@@ -1,0 +1,542 @@
+:root {
+  --bg-top: #181b21;
+  --bg-bottom: #0d0f13;
+  --panel: rgba(255, 255, 255, 0.055);
+  --border: rgba(255, 255, 255, 0.13);
+  --text-main: #f6f8fb;
+  --text-sub: rgba(255, 255, 255, 0.56);
+  --emerald: #18e874;
+  --emerald-dark: #0e9f4d;
+  --coral: #ff5a52;
+  --amber: #ffb545;
+}
+
+* {
+  box-sizing: border-box;
+  margin: 0;
+  padding: 0;
+  -webkit-tap-highlight-color: transparent;
+}
+
+html, body {
+  width: 100%;
+  height: 100%;
+  height: 100dvh;
+  overflow: hidden;
+  background: radial-gradient(circle at 50% 24%, #20242d 0%, var(--bg-top) 42%, var(--bg-bottom) 100%);
+  color: var(--text-main);
+  font-family: "Pretendard", -apple-system, BlinkMacSystemFont, "Apple SD Gothic Neo", "Malgun Gothic", sans-serif;
+  user-select: none;
+  touch-action: manipulation;
+}
+
+.app-shell {
+  max-width: 460px;
+  height: 100dvh;
+  margin: 0 auto;
+  padding: calc(env(safe-area-inset-top, 0px) + 12px) 16px calc(env(safe-area-inset-bottom, 0px) + 10px);
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  position: relative;
+}
+
+/* 1. 상단 헤더 */
+.top-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.brand-title-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.brand-logo {
+  font-size: 1.32rem;
+  font-weight: 800;
+  letter-spacing: -0.5px;
+  color: #ffffff;
+}
+
+.brand-accent {
+  color: var(--emerald);
+  font-weight: 700;
+}
+
+.mic-badge {
+  font-size: 0.66rem;
+  font-weight: 700;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.1);
+  color: var(--text-sub);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.mic-badge.is-live {
+  background: rgba(24, 232, 116, 0.18);
+  color: var(--emerald);
+}
+
+.brand-sub {
+  font-size: 0.73rem;
+  color: var(--text-sub);
+  margin-top: 2px;
+  white-space: nowrap;
+}
+
+.top-controls {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-shrink: 0;
+}
+
+.icon-btn {
+  width: 31px;
+  height: 31px;
+  border-radius: 50%;
+  border: 1px solid var(--border);
+  background: var(--panel);
+  color: rgba(255, 255, 255, 0.45);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 0.88rem;
+  font-weight: 700;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: all 0.18s ease;
+}
+
+.icon-btn.is-on {
+  color: #ffffff;
+  border-color: rgba(255, 255, 255, 0.26);
+}
+
+.icon-btn:not(.is-on) .sound-wave {
+  display: none;
+}
+
+/* GuitarTuna 스타일 우상단 '자동' 에메랄드 스위치 */
+.auto-switch {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  margin-left: 2px;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.auto-label {
+  font-size: 0.76rem;
+  font-weight: 700;
+  color: rgba(255, 255, 255, 0.88);
+  white-space: nowrap;
+}
+
+.auto-switch input {
+  display: none;
+}
+
+.auto-slider {
+  width: 42px;
+  height: 24px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.18);
+  position: relative;
+  transition: background 0.22s ease;
+}
+
+.auto-slider::after {
+  content: "";
+  position: absolute;
+  top: 3px;
+  left: 3px;
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  background: #ffffff;
+  box-shadow: 0 2px 5px rgba(0, 0, 0, 0.35);
+  transition: transform 0.22s ease;
+}
+
+.auto-switch input:checked + .auto-slider {
+  background: var(--emerald);
+}
+
+.auto-switch input:checked + .auto-slider::after {
+  transform: translateX(18px);
+}
+
+/* 2. 악기 모드 탭 */
+.mode-tabs {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 5px;
+  background: rgba(0, 0, 0, 0.34);
+  padding: 4px;
+  border-radius: 12px;
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  margin-top: 8px;
+}
+
+.mode-tab {
+  border: none;
+  background: transparent;
+  color: var(--text-sub);
+  font-size: 0.82rem;
+  font-weight: 700;
+  padding: 7px 4px;
+  border-radius: 9px;
+  cursor: pointer;
+  transition: all 0.18s ease;
+}
+
+.mode-tab.is-active {
+  background: rgba(255, 255, 255, 0.14);
+  color: #ffffff;
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.25);
+}
+
+/* 3. 상단 실시간 피치 게이지 */
+.meter-section {
+  position: relative;
+  flex: 1 1 auto;
+  min-height: 185px;
+  max-height: 270px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: flex-end;
+  margin: 4px -8px 2px;
+}
+
+#pitchCanvas {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+}
+
+.mic-start-pill {
+  position: absolute;
+  top: 4%;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 6;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 18px;
+  border-radius: 999px;
+  border: 1px solid rgba(24, 232, 116, 0.55);
+  background: rgba(15, 28, 21, 0.92);
+  color: #ffffff;
+  font-size: 0.86rem;
+  font-weight: 700;
+  box-shadow: 0 6px 22px rgba(24, 232, 116, 0.25);
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.mic-start-pill.is-hidden {
+  display: none;
+}
+
+.mic-dot {
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  background: var(--emerald);
+  box-shadow: 0 0 10px var(--emerald);
+}
+
+.target-note-box {
+  position: relative;
+  z-index: 3;
+  text-align: center;
+  padding-bottom: 4px;
+  pointer-events: none;
+}
+
+.target-note {
+  font-size: 2.05rem;
+  font-weight: 800;
+  line-height: 1.05;
+  color: #ffffff;
+  text-shadow: 0 2px 12px rgba(0, 0, 0, 0.65);
+}
+
+.target-note.is-tuned {
+  color: var(--emerald);
+  text-shadow: 0 0 18px rgba(24, 232, 116, 0.55);
+}
+
+.target-note sup {
+  font-size: 1.02rem;
+  font-weight: 700;
+  margin-left: 1px;
+}
+
+.target-freq {
+  font-size: 0.75rem;
+  color: var(--text-sub);
+  margin-top: 2px;
+  min-height: 16px;
+}
+
+/* 4. 하단 기타 헤드 & D·A·E / G·B·E 원형 버튼 */
+.headstock-section {
+  position: relative;
+  height: min(46dvh, 330px);
+  display: grid;
+  grid-template-columns: 62px 1fr 62px;
+  align-items: center;
+}
+
+.headstock-art {
+  width: 100%;
+  height: 100%;
+  display: flex;
+  align-items: flex-end;
+  justify-content: center;
+  overflow: hidden;
+}
+
+.headstock-svg {
+  width: 100%;
+  max-width: 320px;
+  height: 100%;
+}
+
+.peg-column {
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  align-items: center;
+  height: 54%;
+  margin-top: -22px;
+  z-index: 4;
+}
+
+/* 영상 원본 그대로 깔끔한 알파벳 원형 버튼 */
+.string-btn {
+  width: 50px;
+  height: 50px;
+  border-radius: 50%;
+  border: 2px solid rgba(255, 255, 255, 0.28);
+  background: rgba(24, 27, 34, 0.85);
+  color: rgba(255, 255, 255, 0.88);
+  font-size: 1.18rem;
+  font-weight: 700;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: transform 0.14s ease, border-color 0.2s ease, background 0.2s ease, box-shadow 0.2s ease;
+}
+
+.string-btn:active {
+  transform: scale(0.93);
+}
+
+.string-btn.is-selected {
+  border-color: #ffffff;
+  background: rgba(255, 255, 255, 0.16);
+  color: #ffffff;
+  box-shadow: 0 0 16px rgba(255, 255, 255, 0.34);
+}
+
+.string-btn.is-tuned {
+  border-color: rgba(24, 232, 116, 0.72);
+  color: var(--emerald);
+}
+
+.string-btn.is-selected.is-tuned,
+.string-btn.is-locking {
+  border-color: var(--emerald);
+  background: rgba(24, 232, 116, 0.22);
+  color: #ffffff;
+  box-shadow: 0 0 20px rgba(24, 232, 116, 0.55);
+}
+
+/* SVG 현 발광 */
+.svg-string-group.is-active .svg-string-line {
+  stroke: #ffffff;
+}
+.svg-string-group.is-active .svg-string-glow {
+  stroke: rgba(255, 255, 255, 0.25);
+}
+.svg-string-group.is-tuned .svg-string-line {
+  stroke: var(--emerald);
+}
+.svg-string-group.is-tuned .svg-string-glow {
+  stroke: rgba(24, 232, 116, 0.28);
+}
+
+/* 크로매틱 모드 패널 */
+.chromatic-section {
+  height: min(44dvh, 300px);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.chromatic-panel {
+  width: 100%;
+  background: rgba(255, 255, 255, 0.04);
+  border: 1px solid var(--border);
+  border-radius: 18px;
+  padding: 16px 14px;
+}
+
+.chromatic-hint {
+  font-size: 0.76rem;
+  color: var(--text-sub);
+  text-align: center;
+  margin-bottom: 14px;
+}
+
+.chromatic-grid {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 8px;
+}
+
+.chromatic-note-btn {
+  height: 46px;
+  border-radius: 12px;
+  border: 1px solid var(--border);
+  background: rgba(255, 255, 255, 0.05);
+  color: #ffffff;
+  font-size: 1rem;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.chromatic-note-btn.is-sharp {
+  color: #b7c4d8;
+  background: rgba(0, 0, 0, 0.28);
+}
+
+.chromatic-note-btn.is-active {
+  border-color: var(--emerald);
+  background: rgba(24, 232, 116, 0.22);
+  color: var(--emerald);
+  box-shadow: 0 0 14px rgba(24, 232, 116, 0.35);
+}
+
+/* 완료 토스트 & 모달 */
+.complete-toast {
+  position: absolute;
+  bottom: calc(env(safe-area-inset-bottom, 0px) + 14px);
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 10;
+  background: rgba(14, 34, 23, 0.96);
+  border: 1px solid var(--emerald);
+  border-radius: 999px;
+  padding: 8px 14px;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  font-size: 0.82rem;
+  font-weight: 700;
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.55);
+  white-space: nowrap;
+}
+
+.complete-toast button {
+  border: none;
+  background: rgba(255, 255, 255, 0.14);
+  color: #ffffff;
+  font-size: 0.75rem;
+  font-weight: 700;
+  padding: 4px 10px;
+  border-radius: 999px;
+  cursor: pointer;
+}
+
+.modal-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 30;
+  background: rgba(0, 0, 0, 0.74);
+  backdrop-filter: blur(5px);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+}
+
+.modal-card {
+  width: 100%;
+  max-width: 390px;
+  background: #1a1e26;
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  border-radius: 20px;
+  padding: 20px 18px;
+  box-shadow: 0 18px 45px rgba(0, 0, 0, 0.65);
+}
+
+.modal-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 14px;
+}
+
+.modal-header h2 {
+  font-size: 1.08rem;
+}
+
+.modal-close {
+  border: none;
+  background: transparent;
+  color: var(--text-sub);
+  font-size: 1.15rem;
+  cursor: pointer;
+}
+
+.guide-list {
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: 11px;
+  margin-bottom: 16px;
+}
+
+.guide-list li strong {
+  display: block;
+  font-size: 0.86rem;
+  color: var(--emerald);
+  margin-bottom: 2px;
+}
+
+.guide-list li span {
+  font-size: 0.79rem;
+  line-height: 1.45;
+  color: rgba(255, 255, 255, 0.82);
+}
+
+.modal-confirm-btn {
+  width: 100%;
+  padding: 12px;
+  border-radius: 12px;
+  border: none;
+  background: var(--emerald);
+  color: #071b10;
+  font-size: 0.92rem;
+  font-weight: 800;
+  cursor: pointer;
+}
+
+.is-hidden {
+  display: none !important;
+}

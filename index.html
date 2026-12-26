@@ -1,0 +1,144 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+  <meta name="theme-color" content="#111317" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="apple-mobile-web-app-title" content="기타튜너" />
+  <meta name="description" content="통기타·일렉기타·크로매틱 실시간 고정밀 휴대폰 기타 튜너 PWA" />
+  <title>기타튜너 · Guitar Tuner</title>
+  <link rel="manifest" href="./manifest.json" />
+  <link rel="icon" type="image/svg+xml" href="./icons/icon.svg" />
+  <link rel="apple-touch-icon" href="./icons/icon-192.png" />
+  <link rel="stylesheet" href="./css/style.css" />
+</head>
+<body>
+  <main class="app-shell" id="appShell">
+    <!-- 1. 상단 헤더: 브랜드 / 유틸 아이콘 / 자동(AUTO) 토글 -->
+    <header class="top-bar">
+      <div class="brand-area">
+        <div class="brand-title-row">
+          <span class="brand-logo">guitar<span class="brand-accent">tuner</span></span>
+          <span class="mic-badge" id="micBadge" title="마이크 상태">대기중</span>
+        </div>
+        <div class="brand-sub" id="tuningSubLabel">기타 6현 표준 · EADGBE</div>
+      </div>
+
+      <div class="top-controls">
+        <button type="button" class="icon-btn is-on" id="btnSound" aria-label="효과음 및 기준음 켜기/끄기" title="소리 켜짐">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"></polygon>
+            <path class="sound-wave" d="M15.54 8.46a5 5 0 0 1 0 7.07"></path>
+            <path class="sound-wave" d="M19.07 4.93a10 10 0 0 1 0 14.14"></path>
+          </svg>
+        </button>
+
+        <button type="button" class="icon-btn is-on" id="btnVibrate" aria-label="진동 켜기/끄기" title="진동 켜짐">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <rect x="6" y="4" width="12" height="16" rx="2"></rect>
+            <path d="M2 8v8"></path>
+            <path d="M22 8v8"></path>
+          </svg>
+        </button>
+
+        <button type="button" class="icon-btn" id="btnGuide" aria-label="튜닝 가이드 열기" title="10초 튜닝 가이드">?</button>
+
+        <label class="auto-switch" id="autoSwitchWrap">
+          <span class="auto-label">자동</span>
+          <input type="checkbox" id="chkAuto" checked />
+          <span class="auto-slider"></span>
+        </label>
+      </div>
+    </header>
+
+    <!-- 2. 모드 전환 탭: 통기타 / 일렉기타 / 크로매틱 -->
+    <nav class="mode-tabs" aria-label="악기 모드 선택">
+      <button type="button" class="mode-tab is-active" data-mode="acoustic">통기타</button>
+      <button type="button" class="mode-tab" data-mode="electric">일렉기타</button>
+      <button type="button" class="mode-tab" data-mode="chromatic">크로매틱</button>
+    </nav>
+
+    <!-- 3. 상단 실시간 피치 게이지 (좌우 숫자 버블 + 흐르는 꼬리선) -->
+    <section class="meter-section" aria-label="실시간 음정 게이지">
+      <canvas id="pitchCanvas"></canvas>
+
+      <!-- 마이크 시작 버튼 오버레이 (권한 활성화 전 또는 일시정지 시) -->
+      <button type="button" class="mic-start-pill" id="btnStartMic">
+        <span class="mic-dot"></span>
+        <span id="micStartText">터치하여 튜닝 시작 (마이크 켜기)</span>
+      </button>
+
+      <!-- 중앙 현재 타겟 음이름 및 주파수 -->
+      <div class="target-note-box">
+        <div class="target-note" id="targetNoteDisplay">
+          <span id="noteMain">E</span><sup id="noteSup">2</sup>
+        </div>
+        <div class="target-freq" id="freqDisplay">줄을 튕겨 주세요</div>
+      </div>
+    </section>
+
+    <!-- 4. 하단 기타 헤드 & 원형 줄 버튼 (좌 D·A·E / 우 G·B·E) -->
+    <section class="headstock-section" id="guitarStage">
+      <div class="peg-column peg-left" id="leftPegCol">
+        <button type="button" class="string-btn" data-string="4" aria-label="4번줄 D">D</button>
+        <button type="button" class="string-btn" data-string="5" aria-label="5번줄 A">A</button>
+        <button type="button" class="string-btn" data-string="6" aria-label="6번줄 E">E</button>
+      </div>
+
+      <div class="headstock-art" id="headstockArt"></div>
+
+      <div class="peg-column peg-right" id="rightPegCol">
+        <button type="button" class="string-btn" data-string="3" aria-label="3번줄 G">G</button>
+        <button type="button" class="string-btn" data-string="2" aria-label="2번줄 B">B</button>
+        <button type="button" class="string-btn" data-string="1" aria-label="1번줄 E">E</button>
+      </div>
+    </section>
+
+    <!-- 크로매틱 모드 전용 하단 영역 -->
+    <section class="chromatic-section is-hidden" id="chromaticStage"></section>
+
+    <!-- 6줄 전체 완료 축하 토스트 -->
+    <div class="complete-toast is-hidden" id="completeToast">
+      <span>✨ 6줄 모두 정음 튜닝 완료!</span>
+      <button type="button" id="btnResetTuned">초기화</button>
+    </div>
+  </main>
+
+  <!-- 10초 핵심 튜닝 가이드 모달 (참고 쇼츠 영상 핵심 요약) -->
+  <div class="modal-backdrop is-hidden" id="guideModal" role="dialog" aria-modal="true" aria-labelledby="guideTitle">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h2 id="guideTitle">🎸 10초 기타 튜닝 가이드</h2>
+        <button type="button" class="modal-close" id="btnCloseGuide" aria-label="닫기">✕</button>
+      </div>
+      <ul class="guide-list">
+        <li>
+          <strong>① 줄 순서 (6·5·4·3·2·1 = E·A·D·G·B·E)</strong>
+          <span>가장 굵은 맨 위 줄이 좌측 아래 <b>E</b>(6번줄), 가장 가는 맨 아래 줄이 우측 아래 <b>E</b>(1번줄)입니다.</span>
+        </li>
+        <li>
+          <strong>② 낮음(좌측 -숫자) → 줄 조이기</strong>
+          <span>원에 <b>-숫자(음조 올리기)</b>가 뜨면 음이 낮으므로 헤드 페그를 감아 조여 주세요.</span>
+        </li>
+        <li>
+          <strong>③ 높음(우측 +숫자) → 줄 풀기</strong>
+          <span>원에 <b>+숫자(음조 낮추기)</b>가 뜨면 음이 높으므로 페그를 풀어 낮춰 주세요.</span>
+        </li>
+        <li>
+          <strong>④ 초록 체크(✓) + '띵!' 소리가 나면 완성!</strong>
+          <span><b>자동</b>을 켜두면 튕기는 줄을 알아서 찾고, 알파벳 원(D·A·E·G·B·E)을 누르면 실제 기타 기준음을 귀로 들을 수 있습니다.</span>
+        </li>
+        <li>
+          <strong>📱 휴대폰 앱으로 설치하기</strong>
+          <span>브라우저 메뉴에서 <b>[홈 화면에 추가]</b>를 누르면 언제든 전체화면 앱으로 바로 켜집니다.</span>
+        </li>
+      </ul>
+      <button type="button" class="modal-confirm-btn" id="btnConfirmGuide">바로 튜닝 시작하기</button>
+    </div>
+  </div>
+
+  <script type="module" src="./js/app.js"></script>
+</body>
+</html>
