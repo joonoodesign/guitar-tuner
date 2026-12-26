@@ -76,9 +76,17 @@ export class PitchStabilizer {
       return { detected: false, rms: this.prevRms };
     }
 
-    const silenceReset = this.lastValidTime > 0 && now - this.lastValidTime > 550;
+    const silenceReset = this.lastValidTime > 0 && now - this.lastValidTime > 600;
     if (silenceReset) {
       this.clearPitchWindow();
+    }
+
+    // 대기 상태에서 새로 소리가 시작될 때는 최소 음량(0.0030) & 명확도(0.78)를 요구해 말소리 잔향/숨소리 차단
+    // 일단 줄이 울리기 시작하면(smoothedFreq > 0) 소리가 0.0018까지 작아져도 끝까지 추적 유지!
+    if (this.smoothedFreq === 0 && mode !== 'electric') {
+      if (rawReading.rms < 0.0030 || rawReading.confidence < 0.78) {
+        return { detected: false, rms: rawReading.rms };
+      }
     }
 
     const isFreshPluck =
@@ -89,21 +97,22 @@ export class PitchStabilizer {
     this.prevRms = rawReading.rms;
     this.lastValidTime = now;
 
-    // 1) 배음 폴드백 (감쇠 중 옥타브 점프 원천 차단)
+    // 1) 배음 폴드백: 수동 잠금 모드이거나, 자동 모드에서 감쇠 후반부(RMS가 줄어드는 중)에
+    // 정확히 현재 추적 주파수의 2배(±45c 이내)로 튄 경우에만 기본파로 복원! (진짜 고음줄 타현을 절반으로 잘못 나누는 현상 차단)
     let effectiveFreq = rawReading.frequency;
     if (!autoString && mode !== 'chromatic') {
       const lockedObj = GUITAR_STRINGS.find((s) => s.number === lockedStringNumber) || GUITAR_STRINGS[0];
       const refF = this.smoothedFreq > 0 ? this.smoothedFreq : lockedObj.freq;
-      effectiveFreq = this.foldHarmonic(effectiveFreq, refF, 240).freq;
+      effectiveFreq = this.foldHarmonic(effectiveFreq, refF, 220).freq;
     } else if (!isFreshPluck && this.smoothedFreq > 0) {
-      const foldedRes = this.foldHarmonic(effectiveFreq, this.smoothedFreq, 130);
+      const foldedRes = this.foldHarmonic(effectiveFreq, this.smoothedFreq, 50);
       if (foldedRes.folded) {
         effectiveFreq = foldedRes.freq;
         this.altFreqBuffer = [];
       } else if (Math.abs(centsBetween(effectiveFreq, this.smoothedFreq)) > 150) {
         // 이전 줄이 울리는 도중 다른 줄을 새로 튕긴 경우: 3프레임 연속 일관된 주파수면 즉시 새 줄로 전환
         if (
-          rawReading.confidence >= 0.84 &&
+          rawReading.confidence >= 0.78 &&
           (this.altFreqBuffer.length === 0 ||
             Math.abs(centsBetween(effectiveFreq, this.altFreqBuffer[this.altFreqBuffer.length - 1])) <= 35)
         ) {
@@ -119,7 +128,7 @@ export class PitchStabilizer {
             return { detected: false, rms: rawReading.rms, warmingUpNewString: true, stringInfo: curObj };
           }
         } else {
-          this.altFreqBuffer = rawReading.confidence >= 0.84 ? [effectiveFreq] : [];
+          this.altFreqBuffer = rawReading.confidence >= 0.78 ? [effectiveFreq] : [];
           const curObj = GUITAR_STRINGS.find((s) => s.number === this.activeStringNumber) || GUITAR_STRINGS[0];
           return { detected: false, rms: rawReading.rms, rejectedOutlier: true, stringInfo: curObj };
         }
@@ -128,23 +137,28 @@ export class PitchStabilizer {
       }
     }
 
-    // 2) 경량 3프레임 중앙값(3-Tap Median) 필터: 지연(35ms)은 최소화하면서 1프레임 스파이크는 100% 제거
+    // 2) 3프레임 일관성 & 중앙값(3-Tap Median) 필터:
+    // 사람 말소리처럼 프레임마다 음정이 급변(>40c)하는 소리는 대기 중에 걸러내고, 현 진동만 통과!
+    if (
+      this.smoothedFreq === 0 &&
+      this.recentFreqs.length > 0 &&
+      Math.abs(centsBetween(effectiveFreq, this.recentFreqs[this.recentFreqs.length - 1])) > 45
+    ) {
+      this.recentFreqs = [effectiveFreq];
+      return { detected: false, rms: rawReading.rms, unstableOnset: true };
+    }
+
     this.recentFreqs.push(effectiveFreq);
     if (this.recentFreqs.length > 3) {
       this.recentFreqs.shift();
     }
-    // 첫 타현 1프레임 어택 피크만 건너뛰고 2프레임(70ms)부터 즉시 반응 시작
-    if (this.recentFreqs.length < 2) {
+    // 첫 타현 직후 2프레임(70ms) 어택 노이즈/말소리 자음 구간을 검증 후 3번째 프레임(105ms)부터 깔끔하게 표시
+    if (this.recentFreqs.length < 3) {
       return { detected: false, rms: rawReading.rms, warmingUp: true };
     }
 
-    let medianFreq;
-    if (this.recentFreqs.length === 2) {
-      medianFreq = (this.recentFreqs[0] + this.recentFreqs[1]) * 0.5;
-    } else {
-      const sorted = [...this.recentFreqs].sort((a, b) => a - b);
-      medianFreq = sorted[1];
-    }
+    const sorted = [...this.recentFreqs].sort((a, b) => a - b);
+    const medianFreq = sorted[1];
 
     // 3) 1-Euro 방향성 속도 감지 스무딩:
     // 최근 4프레임의 순이동량(방향성 추세) vs 총진동량(앞뒤 흔들림) 비율로 '페그 회전'과 '제자리 떨림'을 구분!

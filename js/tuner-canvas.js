@@ -46,11 +46,12 @@ export class TunerPitchCanvas {
   }
 
   /**
-   * 센트(-120c ~ +120c)를 화면 가로 정규 좌표(-1 ~ +1)로 부드럽게 매핑
+   * 많이 풀린 줄(-220c ~ +220c)도 끝벽에 달라붙지 않고 페그를 돌리는 즉시 움직임이 보이도록 비포화 곡선 매핑
    */
   centsToNormX(cents) {
-    const scaled = cents / 52;
-    return Math.tanh(scaled * 1.15);
+    const sign = cents < 0 ? -1 : 1;
+    const absC = Math.abs(cents);
+    return sign * (absC / (absC + 38));
   }
 
   pushReading(reading, lockedSuccess = false) {
@@ -263,10 +264,13 @@ export class TunerPitchCanvas {
       ctx.lineTo(x + 8, y - 5.5);
       ctx.stroke();
     } else {
-      // 스쳐 지나가거나 미세 조절 중일 때는 실시간 센트 숫자(-12, -3, -1, 0, +1, +4...) 그대로 표시!
-      const label = this.displayValue > 0 ? `+${this.displayValue}` : `${this.displayValue}`;
+      // 스쳐 지나가거나 미세 조절 중일 때는 실시간 센트 숫자 표시 (±99 초과 시 깔끔히 ±99+ 또는 축약 폰트)
+      const clampedVal = Math.max(-99, Math.min(99, this.displayValue));
+      const label = clampedVal > 0 ? `+${clampedVal}` : `${clampedVal}`;
       ctx.fillStyle = '#ffffff';
-      ctx.font = '700 13.5px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif';
+      ctx.font = Math.abs(clampedVal) >= 100
+        ? '700 11.5px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif'
+        : '700 13.5px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif';
       ctx.textAlign = 'center';
       ctx.textBaseline = 'middle';
       ctx.fillText(label, x, y + 0.5);

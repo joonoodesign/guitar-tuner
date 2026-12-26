@@ -21,6 +21,7 @@ const state = {
   lockedForCurrentPluck: false,
   lastLockedKey: '',
   lastLockedAt: 0,
+  lastDetectedAt: 0,
   wakeLock: null,
 };
 
@@ -313,9 +314,20 @@ function handlePitchReading(reading, now) {
     if (state.inTuneStreakFrames === 0) {
       state.lockedForCurrentPluck = false;
     }
+    // 1.1초 이상 소리가 멈추면 하단 주파수 문구도 굳어있지 않고 깔끔히 대기 안내로 복귀
+    if (state.lastDetectedAt > 0 && now - state.lastDetectedAt > 1100) {
+      state.lastDetectedAt = 0;
+      el.freqDisplay.textContent = '줄을 튕겨 주세요';
+      el.targetNoteDisplay.classList.remove('is-tuned');
+      if (state.mode !== 'chromatic') {
+        updateStringSelectionUI(false);
+      }
+    }
     pitchCanvas.pushReading(reading, false);
     return;
   }
+
+  state.lastDetectedAt = now;
 
   let currentKey = '';
   if (state.mode === 'chromatic') {
@@ -379,7 +391,7 @@ function handlePitchReading(reading, now) {
 function registerServiceWorker() {
   if ('serviceWorker' in navigator && location.protocol.startsWith('http')) {
     navigator.serviceWorker
-      .register('./sw.js?v=4')
+      .register('./sw.js?v=5')
       .then((reg) => reg.update().catch(() => {}))
       .catch(() => {});
   }

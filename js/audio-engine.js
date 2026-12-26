@@ -56,19 +56,14 @@ export class TunerAudioEngine {
 
     this.sourceNode = ctx.createMediaStreamSource(this.mediaStream);
 
-    // 에어컨·발소리 초저역 험(<52Hz) 차단 + 스마트폰 소형 마이크 저역 기본파(E2~D3) 보강 + 고차 배음 억제
+    // 에어컨·발소리 초저역 험(<55Hz) 및 고주파 피크 마찰음(>1200Hz)만 깔끔히 정리 (통기타 바디 공명음 과증폭 방지)
     this.highpassNode = ctx.createBiquadFilter();
     this.highpassNode.type = 'highpass';
-    this.highpassNode.frequency.value = 52;
-
-    this.bassBoostNode = ctx.createBiquadFilter();
-    this.bassBoostNode.type = 'lowshelf';
-    this.bassBoostNode.frequency.value = 165;
-    this.bassBoostNode.gain.value = 7.5;
+    this.highpassNode.frequency.value = 55;
 
     this.lowpassNode = ctx.createBiquadFilter();
     this.lowpassNode.type = 'lowpass';
-    this.lowpassNode.frequency.value = this.mode === 'chromatic' ? 1400 : 720;
+    this.lowpassNode.frequency.value = this.mode === 'chromatic' ? 1500 : 1200;
 
     this.preampNode = ctx.createGain();
     this.updateModePreamp(this.mode);
@@ -78,8 +73,7 @@ export class TunerAudioEngine {
     this.analyserNode.smoothingTimeConstant = 0.0;
 
     this.sourceNode.connect(this.highpassNode);
-    this.highpassNode.connect(this.bassBoostNode);
-    this.bassBoostNode.connect(this.lowpassNode);
+    this.highpassNode.connect(this.lowpassNode);
     this.lowpassNode.connect(this.preampNode);
     this.preampNode.connect(this.analyserNode);
 
@@ -115,7 +109,7 @@ export class TunerAudioEngine {
     const targetGain = mode === 'electric' ? 4.5 : 1.35;
     this.preampNode.gain.setTargetAtTime(targetGain, this.audioCtx.currentTime, 0.03);
     if (this.lowpassNode) {
-      this.lowpassNode.frequency.setTargetAtTime(mode === 'chromatic' ? 1400 : 720, this.audioCtx.currentTime, 0.03);
+      this.lowpassNode.frequency.setTargetAtTime(mode === 'chromatic' ? 1500 : 1150, this.audioCtx.currentTime, 0.03);
     }
   }
 

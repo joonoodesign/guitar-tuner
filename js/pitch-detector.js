@@ -1,17 +1,14 @@
 /**
- * 고정밀 기타 피치 검출 모듈 (YIN 차분 정규화 + 포물선 서브샘플 보간)
- * - 6번줄 E2(82.41Hz) 소형 마이크 배음(2·3배음 우세) 옥타브 튐 방지
- * - 통기타 / 일렉기타(언플러그드 저음량) / 크로매틱 3종 모드 지원
+ * 고정밀 실제 기타 피치 검출 모듈 (McLeod Pitch Method NSDF + Goertzel 스펙트럼 검증 v5)
+ * - 고정 임계값 YIN이 실내 잔향/어택 노이즈에서 2T·3T(절반·1/3 저음)로 빠지던 문제를
+ *   MPM(NSDF 양수 구간별 Key Maxima + 최고 피크 대비 0.88 상대 임계값)으로 근본 해결
+ * - 6번줄 저음 감쇠 시 2배음(2*f0) 쏠림은 Goertzel 실측 스펙트럼(0.5f·1.5f 실존 여부)으로만 정밀 복원
  */
 
 export const A4_FREQ = 440.0;
 
 export const NOTE_NAMES_SHARP = ['C', 'C♯', 'D', 'D♯', 'E', 'F', 'F♯', 'G', 'G♯', 'A', 'A♯', 'B'];
 
-/**
- * 표준 기타 6현 (EADGBE) 정의
- * 영상(GuitarTuna) 레이아웃 기준: 좌측 상→하 D(4), A(5), E(6) / 우측 상→하 G(3), B(2), E(1)
- */
 export const GUITAR_STRINGS = [
   { id: 'E2', number: 6, label: 'E', displayNote: 'E', displaySub: '2', freq: 82.4069, midi: 40, side: 'left', row: 2 },
   { id: 'A2', number: 5, label: 'A', displayNote: 'A', displaySub: '', freq: 110.0000, midi: 45, side: 'left', row: 1 },
@@ -21,7 +18,7 @@ export const GUITAR_STRINGS = [
   { id: 'E4', number: 1, label: 'E', displayNote: 'E', displaySub: '4', freq: 329.6276, midi: 64, side: 'right', row: 2 },
 ];
 
-export const IN_TUNE_CENTS = 4.5;
+export const IN_TUNE_CENTS = 1.8;
 
 export function calculateRMS(buffer) {
   let sum = 0;
@@ -37,15 +34,57 @@ export function centsBetween(freq, targetFreq) {
 }
 
 /**
- * YIN 알고리즘 기반 기본 주파수(f0) 검출
+ * Hann 윈도우 단일 빈 DFT 진폭(Goertzel/DFT Magnitude) 실측
+ */
+export function measureSpectralMagnitude(buffer, sampleRate, targetFreq, maxSamples = 3072) {
+  if (targetFreq <= 20 || targetFreq >= sampleRate * 0.48) return 0;
+  const N = Math.min(buffer.length, maxSamples);
+  const omega = (2 * Math.PI * targetFreq) / sampleRate;
+  let real = 0;
+  let imag = 0;
+  const invN1 = 1 / (N - 1);
+
+  for (let n = 0; n < N; n++) {
+    const w = 0.5 * (1 - Math.cos(2 * Math.PI * n * invN1));
+    const s = buffer[n] * w;
+    const angle = omega * n;
+    real += s * Math.cos(angle);
+    imag -= s * Math.sin(angle);
+  }
+  return Math.sqrt(real * real + imag * imag) / (N * 0.5);
+}
+
+/**
+ * NSDF 피크 근처 포물선 서브샘플 보간 (최대점 탐색)
+ */
+function refinePeakParabolic(nsdf, tau, tauMax) {
+  if (tau > 1 && tau < tauMax) {
+    const y0 = nsdf[tau - 1];
+    const y1 = nsdf[tau];
+    const y2 = nsdf[tau + 1];
+    const denom = 2 * (2 * y1 - y0 - y2);
+    if (Math.abs(denom) > 1e-12) {
+      const delta = (y2 - y0) / denom;
+      if (Math.abs(delta) < 1) {
+        const peakVal = y1 + 0.25 * (y2 - y0) * delta;
+        return { tau: tau + delta, val: peakVal };
+      }
+    }
+  }
+  return { tau, val: nsdf[tau] };
+}
+
+/**
+ * McLeod Pitch Method (NSDF 상대 임계 탐색) + Goertzel 스펙트럼 검증
+ * (기존 호출 호환을 위해 함수명 detectPitchYIN 유지)
  */
 export function detectPitchYIN(buffer, sampleRate, options = {}) {
   const {
-    minFreq = 55.0,   // 많이 풀린 6번줄(A1 근처)까지 커버
-    maxFreq = 1050.0, // 하이프렛 및 크로매틱 고음 커버
-    yinThreshold = 0.13,
-    maxConfidenceThreshold = 0.19, // 신뢰도 81% 미만(주변 소음·잔향 끝물) 과감히 차단
-    rmsGate = 0.013,
+    minFreq = 60.0,
+    maxFreq = 1050.0,
+    clarityThreshold = 0.74,   // 최소 주기 명확도 (실내 잔향 기타음 0.78~0.99 통과, 생활소음 <0.68 차단)
+    relativeCutoff = 0.88,     // McLeod 표준 k=0.88 상대 피크 비율
+    rmsGate = 0.0020,
   } = options;
 
   const rms = calculateRMS(buffer);
@@ -55,142 +94,180 @@ export function detectPitchYIN(buffer, sampleRate, options = {}) {
 
   const tauMin = Math.max(2, Math.floor(sampleRate / maxFreq));
   const tauMax = Math.min(Math.floor(buffer.length / 2), Math.ceil(sampleRate / minFreq));
-  const windowSize = Math.min(buffer.length - tauMax - 1, 1700);
+  const W = Math.min(buffer.length - tauMax - 1, 1800);
 
-  if (windowSize <= tauMin) {
+  if (W <= tauMin) {
     return { detected: false, frequency: 0, confidence: 0, rms };
   }
 
-  const diff = new Float32Array(tauMax + 1);
-  const cmndf = new Float32Array(tauMax + 1);
-  cmndf[0] = 1;
+  // 1) NSDF(tau) = 2 * r(tau) / m(tau) 계산
+  const nsdf = new Float32Array(tauMax + 1);
+  let baseSq = 0;
+  for (let i = 0; i < W; i++) {
+    baseSq += buffer[i] * buffer[i];
+  }
 
-  // 1) 차분 함수 d(tau) 계산
+  let shiftedSq = baseSq;
   for (let tau = 1; tau <= tauMax; tau++) {
-    let sum = 0;
-    for (let i = 0; i < windowSize; i++) {
-      const delta = buffer[i] - buffer[i + tau];
-      sum += delta * delta;
+    shiftedSq += buffer[W - 1 + tau] * buffer[W - 1 + tau] - buffer[tau - 1] * buffer[tau - 1];
+    let acf = 0;
+    for (let i = 0; i < W; i++) {
+      acf += buffer[i] * buffer[i + tau];
     }
-    diff[tau] = sum;
+    const denom = baseSq + shiftedSq;
+    nsdf[tau] = denom > 1e-12 ? (2 * acf) / denom : 0;
   }
 
-  // 2) 누적 평균 정규화 차분 함수 d'(tau)
-  let runningSum = 0;
-  for (let tau = 1; tau <= tauMax; tau++) {
-    runningSum += diff[tau];
-    cmndf[tau] = runningSum > 0 ? (diff[tau] * tau) / runningSum : 1;
+  // 2) McLeod Key Maxima 추출: 음수->양수 영교차 이후 다음 음수 영교차 전까지의 구간별 최고 피크만 수집
+  const keyMaxima = [];
+  let inPositiveRegion = false;
+  let curMaxTau = -1;
+  let curMaxVal = -Infinity;
+
+  // tauMin 이전에서 이미 양수 구간으로 시작했는지 체크하되, 첫 하강 경사(tau=0 자기상관 꼬리)는 건너뜀
+  let startTau = tauMin;
+  while (startTau <= tauMax && nsdf[startTau] > 0 && nsdf[startTau] >= nsdf[startTau - 1] === false) {
+    startTau++;
   }
 
-  // 3) 첫 임계값 이하 골짜기(Local Minimum) 탐색
-  let tauEstimate = -1;
-  for (let tau = tauMin; tau <= tauMax; tau++) {
-    if (cmndf[tau] < yinThreshold) {
-      while (tau + 1 <= tauMax && cmndf[tau + 1] < cmndf[tau]) {
-        tau++;
+  for (let tau = startTau; tau <= tauMax; tau++) {
+    const v = nsdf[tau];
+    if (v > 0) {
+      if (!inPositiveRegion) {
+        inPositiveRegion = true;
+        curMaxTau = tau;
+        curMaxVal = v;
+      } else if (v > curMaxVal) {
+        curMaxVal = v;
+        curMaxTau = tau;
       }
-      tauEstimate = tau;
+    } else if (inPositiveRegion) {
+      if (curMaxTau >= tauMin) {
+        keyMaxima.push(refinePeakParabolic(nsdf, curMaxTau, tauMax));
+      }
+      inPositiveRegion = false;
+    }
+  }
+  if (inPositiveRegion && curMaxTau >= tauMin && curMaxTau < tauMax) {
+    keyMaxima.push(refinePeakParabolic(nsdf, curMaxTau, tauMax));
+  }
+
+  if (keyMaxima.length === 0) {
+    return { detected: false, frequency: 0, confidence: 0, rms };
+  }
+
+  // 3) 전체 최고 피크 대비 상대 임계값(0.88 * highestPeak)을 넘는 첫 번째(가장 짧은 주기) 피크 선택!
+  let highestPeak = 0;
+  for (const km of keyMaxima) {
+    if (km.val > highestPeak) highestPeak = km.val;
+  }
+
+  if (highestPeak < clarityThreshold) {
+    return { detected: false, frequency: 0, confidence: highestPeak, rms };
+  }
+
+  const threshold = Math.max(clarityThreshold * 0.92, highestPeak * relativeCutoff);
+  let chosen = keyMaxima[0];
+  for (const km of keyMaxima) {
+    if (km.val >= threshold) {
+      chosen = km;
       break;
     }
   }
 
-  // 4) 임계 미달 시 전체 최소점 폴백
-  if (tauEstimate === -1) {
-    let minVal = Infinity;
-    let minTau = -1;
-    for (let tau = tauMin; tau <= tauMax; tau++) {
-      if (cmndf[tau] < minVal) {
-        minVal = cmndf[tau];
-        minTau = tau;
+  let fCand = sampleRate / chosen.tau;
+  let confidence = Math.max(0, Math.min(1, chosen.val));
+
+  // nsdf 국소 피크 직접 탐색 헬퍼 (실내 저주파 흔들림으로 영교차를 건너뛴 경우에도 피크 정밀 포착)
+  const findLocalNsdfPeak = (centerTau) => {
+    const c = Math.round(centerTau);
+    const rad = Math.max(3, Math.round(centerTau * 0.08));
+    const lo = Math.max(tauMin, c - rad);
+    const hi = Math.min(tauMax - 1, c + rad);
+    let bestT = -1;
+    let bestV = -Infinity;
+    for (let t = lo; t <= hi; t++) {
+      if (nsdf[t] > bestV) {
+        bestV = nsdf[t];
+        bestT = t;
       }
     }
-    if (minTau !== -1 && minVal < maxConfidenceThreshold) {
-      tauEstimate = minTau;
-    }
-  }
-
-  if (tauEstimate === -1) {
-    return { detected: false, frequency: 0, confidence: 0, rms };
-  }
-
-  // 포물선 보간 최소값 헬퍼 (정수 샘플 격자 위상 오차 제거)
-  const interpolatedCmndf = (idx) => {
-    if (idx <= 1 || idx >= tauMax) return cmndf[idx];
-    const s0 = cmndf[idx - 1];
-    const s1 = cmndf[idx];
-    const s2 = cmndf[idx + 1];
-    const denom = 2 * (2 * s1 - s2 - s0);
-    if (Math.abs(denom) > 1e-12) {
-      const delta = (s2 - s0) / denom;
-      if (Math.abs(delta) < 1) {
-        return Math.max(0, s1 - 0.25 * (s0 - s2) * delta);
-      }
-    }
-    return s1;
+    return bestT !== -1 && bestV > 0.55 ? refinePeakParabolic(nsdf, bestT, tauMax) : null;
   };
 
-  // 4-B) ★ 서브하모닉(2·tau, 3·tau, 4·tau) 기본파 복원 검증
-  // 진짜 고음(예: 1번줄 E4)은 tauEstimate 자체에서 이미 보간 cmndf가 0에 수렴(<0.015)하므로 나눗셈 금지.
-  // 반면 기본파가 감쇠해 배음(T0/2, T0/3)에 걸린 저음현은 tauEstimate에 홀수 배음 잔차(>0.018)가 남고 정수배 주기(k*tau)에서 잔차가 소멸함.
-  let bestFundamentalTau = tauEstimate;
-  let bestCmndf = interpolatedCmndf(tauEstimate);
-
-  if (bestCmndf > 0.016) {
-    for (const mult of [2, 3, 4]) {
-      const center = Math.round(tauEstimate * mult);
-      if (center > tauMax) break;
-      const searchRadius = Math.max(3, Math.round(tauEstimate * 0.06));
-      const lo = Math.max(tauMin, center - searchRadius);
-      const hi = Math.min(tauMax, center + searchRadius);
-
-      let subTau = -1;
-      let subMinVal = Infinity;
-      for (let t = lo; t <= hi; t++) {
-        if (cmndf[t] < subMinVal) {
-          subMinVal = cmndf[t];
-          subTau = t;
-        }
-      }
-
-      if (subTau !== -1) {
-        const subInterp = interpolatedCmndf(subTau);
-        if (subInterp < maxConfidenceThreshold && subInterp < bestCmndf * 0.45 && (bestCmndf - subInterp) > 0.015) {
-          bestFundamentalTau = subTau;
-          bestCmndf = subInterp;
+  // 4) ★ 양방향 Goertzel 스펙트럼 배음 검증 (옥타브 위 2*f0 쏠림 & 유령 1/2·1/3 저음 빠짐 동시 차단!)
+  // 4-A) 유령 1/3 서브하모닉 교정 (1f·2f·4f 에너지가 전무하고 3f만 존재할 때)
+  if (fCand * 3 <= maxFreq) {
+    const m3 = measureSpectralMagnitude(buffer, sampleRate, fCand * 3);
+    if (m3 > 1e-5) {
+      const mNon3 =
+        measureSpectralMagnitude(buffer, sampleRate, fCand) +
+        measureSpectralMagnitude(buffer, sampleRate, fCand * 2) +
+        measureSpectralMagnitude(buffer, sampleRate, fCand * 4);
+      if (mNon3 / m3 < 0.16) {
+        const pk3 = findLocalNsdfPeak(chosen.tau / 3);
+        if (pk3) {
+          chosen = pk3;
+          fCand = sampleRate / chosen.tau;
+          confidence = Math.max(confidence, pk3.val);
         }
       }
     }
   }
-  tauEstimate = bestFundamentalTau;
 
-  // 5) 포물선 서브샘플 정밀 보간 (raw diff 기준으로 위상 왜곡 최소화)
-  let betterTau = tauEstimate;
-  if (tauEstimate > 1 && tauEstimate < tauMax) {
-    const s0 = diff[tauEstimate - 1];
-    const s1 = diff[tauEstimate];
-    const s2 = diff[tauEstimate + 1];
-    const denom = 2 * (2 * s1 - s2 - s0);
-    if (Math.abs(denom) > 1e-12) {
-      const delta = (s2 - s0) / denom;
-      if (Math.abs(delta) < 1) {
-        betterTau = tauEstimate + delta;
+  // 4-B) 유령 1/2 서브옥타브 교정 (1f·3f 홀수 배음이 전무하고 2f·4f만 존재할 때 -> 73Hz를 146Hz D3로 복원!)
+  if (fCand * 2 <= maxFreq) {
+    const mEven =
+      measureSpectralMagnitude(buffer, sampleRate, fCand * 2) +
+      measureSpectralMagnitude(buffer, sampleRate, fCand * 4);
+    if (mEven > 1e-5) {
+      const mOdd =
+        measureSpectralMagnitude(buffer, sampleRate, fCand) +
+        measureSpectralMagnitude(buffer, sampleRate, fCand * 3);
+      if (mOdd / mEven < 0.13) {
+        const pk2 = findLocalNsdfPeak(chosen.tau / 2);
+        if (pk2) {
+          chosen = pk2;
+          fCand = sampleRate / chosen.tau;
+          confidence = Math.max(confidence, pk2.val);
+        }
       }
     }
   }
 
-  const frequency = sampleRate / betterTau;
-  const confidence = Math.max(0, Math.min(1, 1 - cmndf[tauEstimate]));
+  // 4-C) 반대로 기본파가 약해져 2배음(2*f0) 옥타브 위로 튄 경우 교정
+  const halfFreq = fCand * 0.5;
+  if (halfFreq >= minFreq) {
+    const mMain = measureSpectralMagnitude(buffer, sampleRate, fCand);
+    if (mMain > 1e-6) {
+      const mHalf = measureSpectralMagnitude(buffer, sampleRate, halfFreq);
+      const mThreeHalf = measureSpectralMagnitude(buffer, sampleRate, fCand * 1.5);
+      const mNoise = 0.5 * (
+        measureSpectralMagnitude(buffer, sampleRate, fCand * 0.75) +
+        measureSpectralMagnitude(buffer, sampleRate, fCand * 1.25)
+      ) + 1e-7;
 
-  if (frequency < minFreq || frequency > maxFreq) {
+      const oddPeakSNR = Math.max(mHalf, mThreeHalf) / mNoise;
+      const oddShare = (mHalf + mThreeHalf) / mMain;
+
+      if (oddPeakSNR > 6.5 && oddShare > 0.14) {
+        const pkSub = findLocalNsdfPeak(chosen.tau * 2);
+        if (pkSub && pkSub.val >= clarityThreshold * 0.82) {
+          chosen = pkSub;
+          fCand = sampleRate / chosen.tau;
+          confidence = Math.max(confidence, pkSub.val);
+        }
+      }
+    }
+  }
+
+  if (fCand < minFreq || fCand > maxFreq) {
     return { detected: false, frequency: 0, confidence: 0, rms };
   }
 
-  return { detected: true, frequency, confidence, rms };
+  return { detected: true, frequency: fCand, confidence, rms };
 }
 
-/**
- * 임의 주파수를 12반음 크로매틱 음계로 변환
- */
 export function frequencyToChromatic(freq, a4 = A4_FREQ) {
   const midiFloat = 69 + 12 * Math.log2(freq / a4);
   const midiNearest = Math.round(midiFloat);
@@ -209,9 +286,6 @@ export function frequencyToChromatic(freq, a4 = A4_FREQ) {
   };
 }
 
-/**
- * 가장 가까운 표준 기타 줄 탐색
- */
 export function findNearestGuitarString(freq) {
   let best = GUITAR_STRINGS[0];
   let minAbsCents = Infinity;
@@ -226,23 +300,20 @@ export function findNearestGuitarString(freq) {
   return best;
 }
 
-/**
- * 기타 튜너 통합 판정 (통기타 / 일렉기타 / 크로매틱 + 자동/수동 줄 추적)
- */
 export function analyzeGuitarPitch(buffer, sampleRate, config = {}) {
   const {
-    mode = 'acoustic', // 'acoustic' | 'electric' | 'chromatic'
+    mode = 'acoustic',
     autoString = true,
     lockedStringNumber = 6,
     inTuneCents = IN_TUNE_CENTS,
   } = config;
 
-  // 배경 생활소음·손가락 마찰음을 걸러내고 확실한 타현만 포착하는 안정화 게이트
-  const rmsGate = mode === 'electric' ? 0.0042 : 0.0135;
+  const rmsGate = mode === 'electric' ? 0.0009 : 0.0020;
   const pitch = detectPitchYIN(buffer, sampleRate, {
     rmsGate,
-    minFreq: 55,
+    minFreq: 60,
     maxFreq: mode === 'chromatic' ? 1100 : 520,
+    clarityThreshold: 0.74,
   });
 
   if (!pitch.detected) {
@@ -260,7 +331,7 @@ export function analyzeGuitarPitch(buffer, sampleRate, config = {}) {
       confidence: pitch.confidence,
       rms: pitch.rms,
       cents: chr.cents,
-      displayValue: Math.round(chr.cents / 2), // GuitarTuna 감성 스케일 표시값 (-25 ~ +25)
+      displayValue: Math.round(chr.cents),
       inTune,
       direction,
       coachingText: getCoachingText(direction, chr.cents),
@@ -284,7 +355,7 @@ export function analyzeGuitarPitch(buffer, sampleRate, config = {}) {
     confidence: pitch.confidence,
     rms: pitch.rms,
     cents,
-    displayValue: Math.round(cents / 2),
+    displayValue: Math.round(cents),
     inTune,
     direction,
     coachingText: getCoachingText(direction, cents),
@@ -295,7 +366,7 @@ export function analyzeGuitarPitch(buffer, sampleRate, config = {}) {
 
 function getCoachingText(direction, cents) {
   if (direction === 'ok') return '정확합니다!';
-  const strong = Math.abs(cents) > 35;
+  const strong = Math.abs(cents) > 25;
   if (direction === 'up') {
     return strong ? '음조 올리기 (조임)' : '조금 올리기 (조임)';
   }
