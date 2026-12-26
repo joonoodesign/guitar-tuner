@@ -16,9 +16,9 @@ export class TunerPitchCanvas {
 
     this.displayStyle = 'analog'; // 'analog' | 'bubble'
     this.active = false;
-    this.targetNormX = 0; // -1.0 ~ +1.0
+    this.targetNormX = -0.96; // 대기 시 좌측 휴식 위치(0으로 빨려가는 착시 원천 차단)
     this.currentNormX = 0;
-    this.springPos = 0;
+    this.springPos = -0.96;
     this.springVel = 0;
     this.lastRenderTime = 0;
 
@@ -145,7 +145,8 @@ export class TunerPitchCanvas {
 
     ctx.clearRect(0, 0, w, h);
 
-    const target = this.active ? this.targetNormX : 0;
+    // 대기 중에는 중앙 0이 아니라 좌측 휴식 위치(-0.96)로 자연스럽게 복귀 -> 0에 갖다 붙는 착시 제거
+    const target = this.active ? this.targetNormX : -0.96;
     this.stepSpring(target, dt);
 
     const showCheck = this.active && this.lockedSuccess;
@@ -160,8 +161,8 @@ export class TunerPitchCanvas {
     ctx.lineCap = 'round';
     ctx.stroke();
 
-    // 중앙 ±3.5c 정음 존 하이라이트 호
-    const okHalfAngle = (3.5 / 50) * 0.88 * maxAngle;
+    // 중앙 ±2.5c 정음 존 하이라이트 호
+    const okHalfAngle = (2.5 / 50) * 0.88 * maxAngle;
     ctx.beginPath();
     ctx.arc(centerX, pivotY, radius, -Math.PI / 2 - okHalfAngle, -Math.PI / 2 + okHalfAngle);
     ctx.strokeStyle = showCheck ? '#18e874' : 'rgba(24, 232, 116, 0.48)';

@@ -5,8 +5,8 @@
  * - 2048샘플 슬라이딩 링버퍼를 매 512샘플(10.67ms)마다 갱신
  */
 
-import { detectPitchMPM } from './mpm-core.js?v=20261226_9';
-import { AnalogPhaseTracker } from './phase-tracker.js?v=20261226_9';
+import { detectPitchMPM } from './mpm-core.js?v=20261226_10';
+import { AnalogPhaseTracker } from './phase-tracker.js?v=20261226_10';
 
 const GUITAR_FREQS = [82.4069, 110.0, 146.8324, 195.9977, 246.9417, 329.6276];
 const A4_FREQ = 440.0;
@@ -44,6 +44,8 @@ class GuitarPitchWorkletProcessor extends AudioWorkletProcessor {
     this.filled = 0;
     this.mode = opts.mode || 'acoustic';
     this.lockedStringNumber = 0; // 0 = auto
+    this.isTracking = false;
+    this.dropStreak = 0;
     this.phaseTracker = new AnalogPhaseTracker(this.windowSize, this.hopSize);
 
     this.port.onmessage = (event) => {
@@ -86,21 +88,28 @@ class GuitarPitchWorkletProcessor extends AudioWorkletProcessor {
         this.linear.set(this.ring.subarray(0, this.writeIndex), tailLen);
       }
 
-      const rmsGate = this.mode === 'electric' ? 0.00025 : 0.00045;
+      const rmsGate = this.mode === 'electric' ? 0.00010 : 0.00018;
       const minFreq = this.mode === 'chromatic' ? 58.0 : 68.0;
       const maxFreq = this.mode === 'chromatic' ? 1100 : 750;
+      // 추적 중(isTracking)에는 히스테리시스(0.68)를 적용해 음이 뚝뚝 끊기는 현상 방지
+      const minClarity = this.isTracking ? 0.68 : 0.74;
+      const lowVolClarity = this.isTracking ? 0.72 : 0.80;
       const res = detectPitchMPM(this.linear, sampleRate, {
         minFreq,
         maxFreq,
         rmsGate,
-        minClarity: 0.85,
-        lowVolumeRms: 0.0025,
-        lowVolumeMinClarity: 0.91,
-        peakThresholdRatio: 0.93,
+        minClarity,
+        lowVolumeRms: 0.0012,
+        lowVolumeMinClarity: lowVolClarity,
+        peakThresholdRatio: 0.92,
       });
 
       if (!res.detected) {
-        this.phaseTracker.reset(0);
+        this.dropStreak++;
+        if (this.dropStreak >= 8) {
+          this.isTracking = false;
+          this.phaseTracker.reset(0);
+        }
         this.port.postMessage({
           detected: false,
           frequency: 0,
@@ -110,6 +119,9 @@ class GuitarPitchWorkletProcessor extends AudioWorkletProcessor {
         });
         return true;
       }
+
+      this.isTracking = true;
+      this.dropStreak = 0;
 
       const refFreq = nearestReferenceFreq(res.frequency, this.mode, this.lockedStringNumber);
       const tracked = this.phaseTracker.track(this.linear, sampleRate, refFreq, res.frequency);

@@ -5,7 +5,7 @@
  * - 기존 회귀 테스트 호환(ensurePitchEngine, detectPitchYIN, analyzeGuitarPitch) 유지
  */
 
-import { detectPitchMPM } from './mpm-core.js?v=20261226_9';
+import { detectPitchMPM } from './mpm-core.js?v=20261226_10';
 
 export const A4_FREQ = 440.0;
 
@@ -20,7 +20,7 @@ export const GUITAR_STRINGS = [
   { id: 'E4', number: 1, label: 'E', displayNote: 'E', displaySub: '4', freq: 329.6276, midi: 64, side: 'right', row: 2 },
 ];
 
-export const IN_TUNE_CENTS = 3.5;
+export const IN_TUNE_CENTS = 2.5;
 
 /**
  * 순수 JS MPM 엔진은 별도 WASM 로딩이 필요 없어 즉시 준비 완료
@@ -46,8 +46,8 @@ export function detectPitchYIN(buffer, sampleRate, options = {}) {
   const {
     minFreq = 58.0,
     maxFreq = 1100.0,
-    rmsGate = 0.00045,
-    minConfidence = 0.84,
+    rmsGate = 0.00018,
+    minConfidence = 0.74,
   } = options;
 
   const res = detectPitchMPM(buffer, sampleRate, {
@@ -55,9 +55,9 @@ export function detectPitchYIN(buffer, sampleRate, options = {}) {
     maxFreq,
     rmsGate,
     minClarity: minConfidence,
-    lowVolumeRms: 0.0025,
-    lowVolumeMinClarity: Math.max(minConfidence, 0.90),
-    peakThresholdRatio: 0.93,
+    lowVolumeRms: 0.0012,
+    lowVolumeMinClarity: Math.max(minConfidence, 0.80),
+    peakThresholdRatio: 0.92,
   });
 
   return {
@@ -167,12 +167,12 @@ export function analyzeGuitarPitch(buffer, sampleRate, config = {}) {
     inTuneCents = IN_TUNE_CENTS,
   } = config;
 
-  const rmsGate = mode === 'electric' ? 0.00025 : 0.00045;
+  const rmsGate = mode === 'electric' ? 0.00010 : 0.00018;
   const pitch = detectPitchYIN(buffer, sampleRate, {
     rmsGate,
     minFreq: mode === 'chromatic' ? 58 : 68,
     maxFreq: mode === 'chromatic' ? 1100 : 750,
-    minConfidence: 0.84,
+    minConfidence: 0.74,
   });
 
   return formatPitchReading(pitch, { ...config, inTuneCents });

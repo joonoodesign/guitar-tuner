@@ -11,13 +11,13 @@ import {
   formatPitchReading,
   ensurePitchEngine,
   A4_FREQ,
-} from './pitch-detector.js?v=20261226_9';
-import { PitchStabilizer } from './pitch-stabilizer.js?v=20261226_9';
-import { TunerAudioEngine } from './audio-engine.js?v=20261226_9';
-import { TunerPitchCanvas } from './tuner-canvas.js?v=20261226_9';
-import { renderHeadstockSVG, renderChromaticWheelHTML } from './headstock-svg.js?v=20261226_9';
+} from './pitch-detector.js?v=20261226_10';
+import { PitchStabilizer } from './pitch-stabilizer.js?v=20261226_10';
+import { TunerAudioEngine } from './audio-engine.js?v=20261226_10';
+import { TunerPitchCanvas } from './tuner-canvas.js?v=20261226_10';
+import { renderHeadstockSVG, renderChromaticWheelHTML } from './headstock-svg.js?v=20261226_10';
 
-const APP_VERSION = 'v9';
+const APP_VERSION = 'v10';
 
 const state = {
   mode: 'acoustic',
@@ -385,7 +385,7 @@ function handlePitchReading(reading, now) {
     el.freqDisplay.textContent = `${str.number}번줄 · ${reading.frequency.toFixed(1)} Hz`;
   }
 
-  // 시간 기반 정음 확정: ±3.5c 안에 180ms 이상 머물면 체크(✓) 확정, 벗어나면 즉시 숫자로 복귀
+  // 시간 기반 정음 확정: ±2.5c 안에 280ms 이상 steady하게 머물 때만 체크 확정 (스쳐 지나갈 때 0 붙음 방지)
   if (reading.inTune) {
     if (state.inTuneSince === 0) {
       state.inTuneSince = now;
@@ -396,7 +396,7 @@ function handlePitchReading(reading, now) {
   }
 
   const heldMs = state.inTuneSince > 0 ? now - state.inTuneSince : 0;
-  const isLockedNow = reading.inTune && (heldMs >= 180 || state.lockedForCurrentPluck);
+  const isLockedNow = reading.inTune && (heldMs >= 280 || state.lockedForCurrentPluck);
 
   if (isLockedNow && (!state.lockedForCurrentPluck || currentKey !== state.lastLockedKey || now - state.lastLockedAt > 2400)) {
     state.lockedForCurrentPluck = true;
@@ -436,7 +436,7 @@ function registerServiceWorker() {
       window.location.reload();
     });
     navigator.serviceWorker
-      .register('./sw.js?v=9')
+      .register('./sw.js?v=10')
       .then((reg) => reg.update().catch(() => {}))
       .catch(() => {});
   }

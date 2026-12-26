@@ -13,7 +13,7 @@ import {
   frequencyToChromatic,
   findNearestGuitarString,
   getCoachingText,
-} from './pitch-detector.js?v=20261226_9';
+} from './pitch-detector.js?v=20261226_10';
 
 class OneEuroFilter {
   constructor(minCutoff = 1.4, beta = 0.08, dCutoff = 1.0) {
@@ -102,7 +102,7 @@ export class PitchStabilizer {
       autoString = true,
       lockedStringNumber = 6,
       inTuneEnter = IN_TUNE_CENTS,
-      inTuneExit = 5.0,
+      inTuneExit = 4.0,
     } = options;
 
     if (!raw || !raw.detected) {

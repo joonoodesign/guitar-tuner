@@ -114,7 +114,7 @@ export class TunerAudioEngine {
     if (ctx.audioWorklet && typeof AudioWorkletNode !== 'undefined') {
       try {
         if (!this.workletLoaded) {
-          await ctx.audioWorklet.addModule('./js/pitch-worklet.js?v=20261226_9');
+          await ctx.audioWorklet.addModule('./js/pitch-worklet.js?v=20261226_10');
           this.workletLoaded = true;
         }
         this.workletNode = new AudioWorkletNode(ctx, 'guitar-pitch-processor', {
@@ -200,8 +200,8 @@ export class TunerAudioEngine {
 
   updateModePreamp(mode) {
     if (!this.preampNode || !this.audioCtx) return;
-    // MPM NSDF는 진폭 불변이므로 과증폭 금지: 통기타 1.5x, 일렉 언플러그드 3.5x의 안전한 게인만 적용
-    const targetGain = mode === 'electric' ? 3.5 : 1.5;
+    // MPM NSDF는 진폭 불변이므로 안전한 범위(통기타 2.4x, 일렉 5.0x)만 증폭해 1번줄 저음량 SNR 확보
+    const targetGain = mode === 'electric' ? 5.0 : 2.4;
     this.preampNode.gain.setTargetAtTime(targetGain, this.audioCtx.currentTime, 0.03);
     const lpFreq = mode === 'chromatic' ? 2000 : 1600;
     if (this.lowpassNode) {

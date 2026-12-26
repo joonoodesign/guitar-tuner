@@ -106,11 +106,11 @@ export function detectPitchMPM(buffer, sampleRate, options = {}) {
   const {
     minFreq = 58.0,
     maxFreq = 1100.0,
-    rmsGate = 0.00045,
-    minClarity = 0.84,
-    lowVolumeRms = 0.0025,
-    lowVolumeMinClarity = 0.90,
-    peakThresholdRatio = 0.93,
+    rmsGate = 0.00018,
+    minClarity = 0.74,
+    lowVolumeRms = 0.0012,
+    lowVolumeMinClarity = 0.80,
+    peakThresholdRatio = 0.92,
   } = options;
 
   const n = buffer.length;
@@ -228,14 +228,14 @@ export function detectPitchMPM(buffer, sampleRate, options = {}) {
     }
   }
 
-  // 기음 물리 보정: 2배음이 압도적인 저음현 감쇠에서 반주기(tau)는 기음 역위상으로 NSDF가 깎이고,
-  // 온주기(2*tau)는 기음 동위상으로 보강되어 NSDF가 유의미하게(+0.012 이상) 더 큼 -> 온주기 채택
+  // 기음 물리 보정: 2배음이 압도적인 감쇠 구간에서 반주기(tau)는 기음 역위상으로 NSDF가 깎이고,
+  // 온주기(2*tau)는 기음 동위상으로 보강되어 NSDF가 유의미하게(+0.020 이상) 더 큼 -> 온주기 채택
   if (chosenIdx >= 0) {
     const baseTau = peakTausBuf[chosenIdx];
     const baseVal = peakValsBuf[chosenIdx];
     for (let j = chosenIdx + 1; j < peakCount; j++) {
       const ratio = peakTausBuf[j] / baseTau;
-      if (ratio >= 1.92 && ratio <= 2.08 && peakValsBuf[j] > baseVal + 0.012) {
+      if (ratio >= 1.92 && ratio <= 2.08 && peakValsBuf[j] > baseVal + 0.020) {
         chosenIdx = j;
         break;
       }
