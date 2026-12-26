@@ -1,11 +1,13 @@
-const CACHE_NAME = 'guitar-tuner-pwa-v10';
+const CACHE_NAME = 'guitar-tuner-pwa-v11';
 const ASSETS = [
   './',
   './index.html',
   './manifest.json',
   './css/style.css',
   './js/app.js',
+  './js/ui-controls.js',
   './js/mpm-core.js',
+  './js/spl-meter.js',
   './js/phase-tracker.js',
   './js/pitch-worklet.js',
   './js/pitch-detector.js',

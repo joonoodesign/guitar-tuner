@@ -1,8 +1,8 @@
 /**
- * 휴대폰 기타 튜너 메인 앱 컨트롤러 (v8)
- * - AudioWorklet(10.6ms 슬라이딩 MPM) + 센트 도메인 One-Euro Filter 직결
- * - 시간 기반 정음 확정(180ms 안정 유지 시 체크마크 + '띵!' + 진동)
- * - 서비스 워커 업데이트 시 자동 리로드(controllerchange)로 모바일 구버전 고착 차단
+ * 휴대폰 기타 튜너 메인 앱 컨트롤러 (v11)
+ * - AudioWorklet(10.67ms SPL 바닥소음·클리핑·어택 + MPM + 다중배음 위상비교) 연동
+ * - 선형 게인 슬라이더(0.3x ~ 3.0x) 및 실시간 바닥소음/신호(SNR·불명확) 레벨 미터
+ * - 모바일 통화/백그라운드 트랙 종료 복구, Autoplay suspended 감지, 기준음 스피커 역유입 가드 내장
  */
 
 import {
@@ -11,17 +11,27 @@ import {
   formatPitchReading,
   ensurePitchEngine,
   A4_FREQ,
-} from './pitch-detector.js?v=20261226_10';
-import { PitchStabilizer } from './pitch-stabilizer.js?v=20261226_10';
-import { TunerAudioEngine } from './audio-engine.js?v=20261226_10';
-import { TunerPitchCanvas } from './tuner-canvas.js?v=20261226_10';
-import { renderHeadstockSVG, renderChromaticWheelHTML } from './headstock-svg.js?v=20261226_10';
+} from './pitch-detector.js?v=20261226_11';
+import { PitchStabilizer } from './pitch-stabilizer.js?v=20261226_11';
+import { TunerAudioEngine } from './audio-engine.js?v=20261226_11';
+import { TunerPitchCanvas } from './tuner-canvas.js?v=20261226_11';
+import { SplNoiseAnalyzer } from './spl-meter.js?v=20261226_11';
+import { renderHeadstockSVG, renderChromaticWheelHTML } from './headstock-svg.js?v=20261226_11';
+import {
+  loadInitialUserGain,
+  saveUserGain,
+  formatDeltaHzLabel,
+  LevelMeterController,
+  initGuideModal,
+  registerPwaServiceWorker,
+} from './ui-controls.js?v=20261226_11';
 
-const APP_VERSION = 'v10';
+const APP_VERSION = 'v11';
 
 const state = {
   mode: 'acoustic',
   displayStyle: 'analog',
+  userGain: 1.0,
   autoString: true,
   selectedString: 6,
   soundEnabled: true,
@@ -32,12 +42,16 @@ const state = {
   lastLockedKey: '',
   lastLockedAt: 0,
   lastDetectedAt: 0,
+  lastActiveNoteKey: '',
+  lastFallbackAt: 0,
   wakeLock: null,
 };
 
 const audio = new TunerAudioEngine();
 const stabilizer = new PitchStabilizer();
+const fallbackSpl = new SplNoiseAnalyzer(1024);
 let pitchCanvas = null;
+let levelMeter = null;
 
 const el = {
   micBadge: document.getElementById('micBadge'),
@@ -49,6 +63,12 @@ const el = {
   chkAuto: document.getElementById('chkAuto'),
   autoSwitchWrap: document.getElementById('autoSwitchWrap'),
   modeTabs: document.querySelectorAll('.mode-tab'),
+  btnGainReset: document.getElementById('btnGainReset'),
+  gainValueText: document.getElementById('gainValueText'),
+  gainSlider: document.getElementById('gainSlider'),
+  levelFillBar: document.getElementById('levelFillBar'),
+  levelFloorBar: document.getElementById('levelFloorBar'),
+  levelStatusText: document.getElementById('levelStatusText'),
   canvas: document.getElementById('pitchCanvas'),
   btnStartMic: document.getElementById('btnStartMic'),
   micStartText: document.getElementById('micStartText'),
@@ -69,16 +89,53 @@ const el = {
 
 function init() {
   ensurePitchEngine();
+  levelMeter = new LevelMeterController(el);
+  applyUserGain(loadInitialUserGain(), false);
   pitchCanvas = new TunerPitchCanvas(el.canvas);
+
+  audio.onTrackEnded = () => {
+    syncMicBadgeAndButton('마이크 일시중단 · 터치하여 다시 켜기', '일시정지');
+  };
+
   renderCurrentStage();
   updateStringSelectionUI();
   bindEvents();
-  checkInitialTutorial();
+  initGuideModal({
+    ...el,
+    onConfirm: () => activateMicrophone(),
+  });
   tryAutoStartIfPermitted();
-  registerServiceWorker();
-  // AudioWorklet 미지원 브라우저 전용 폴백 타이머 (Worklet 활성 시 즉시 리턴)
+  registerPwaServiceWorker('./sw.js?v=20261226_11');
   setInterval(runFallbackDspTick, 25);
   requestAnimationFrame(renderLoop);
+}
+
+function syncMicBadgeAndButton(promptText = '', fallbackBadge = '대기중') {
+  const running = audio.isListening && audio.hasLiveTrack() && audio.isContextRunning();
+  if (running) {
+    el.btnStartMic.classList.add('is-hidden');
+    el.micBadge.textContent = 'LIVE';
+    el.micBadge.classList.add('is-live');
+  } else {
+    el.btnStartMic.classList.remove('is-hidden');
+    el.micBadge.classList.remove('is-live');
+    if (audio.isListening && audio.hasLiveTrack() && !audio.isContextRunning()) {
+      el.micStartText.textContent = '화면을 터치하여 튜닝 시작';
+      el.micBadge.textContent = '터치대기';
+    } else {
+      if (promptText) el.micStartText.textContent = promptText;
+      el.micBadge.textContent = fallbackBadge;
+    }
+  }
+}
+
+function applyUserGain(val, persist = true) {
+  const rounded = Math.round(Math.max(0.3, Math.min(3.0, Number(val) || 1.0)) * 10) / 10;
+  state.userGain = rounded;
+  audio.setUserGain(rounded);
+  if (el.gainSlider) el.gainSlider.value = rounded.toFixed(1);
+  if (el.gainValueText) el.gainValueText.textContent = `${rounded.toFixed(1)}x`;
+  if (persist) saveUserGain(rounded);
 }
 
 function renderCurrentStage() {
@@ -144,15 +201,12 @@ function updateStringSelectionUI(activeLocking = false) {
 async function activateMicrophone() {
   try {
     await audio.startMicrophone(handleWorkletPitch);
-    el.btnStartMic.classList.add('is-hidden');
-    el.micBadge.textContent = 'LIVE';
-    el.micBadge.classList.add('is-live');
-    el.freqDisplay.textContent = '줄을 튕겨 주세요';
-    requestWakeLock();
+    syncMicBadgeAndButton();
+    if (audio.isContextRunning()) {
+      requestWakeLock();
+    }
   } catch (err) {
-    el.btnStartMic.classList.remove('is-hidden');
-    el.micStartText.textContent = '마이크 권한을 허용해 주세요 (다시 터치)';
-    el.micBadge.textContent = '권한필요';
+    syncMicBadgeAndButton('마이크 권한을 허용해 주세요 (다시 터치)', '권한필요');
     console.warn('마이크 활성화 안내:', err);
   }
 }
@@ -162,10 +216,10 @@ async function tryAutoStartIfPermitted() {
   try {
     const status = await navigator.permissions.query({ name: 'microphone' });
     if (status.state === 'granted') {
-      activateMicrophone();
+      await activateMicrophone();
     }
   } catch (_) {
-    // iOS Safari 등 permissions.query 미지원 브라우저는 첫 터치로 시작
+    // ignore
   }
 }
 
@@ -186,15 +240,24 @@ async function requestWakeLock() {
 function bindEvents() {
   el.btnStartMic.addEventListener('click', () => activateMicrophone());
 
-  document.body.addEventListener('pointerdown', () => {
-    if (audio.isListening) {
-      audio.ensureContext();
+  document.body.addEventListener('pointerdown', async () => {
+    if (audio.isListening && audio.hasLiveTrack()) {
+      await audio.ensureContext();
+      syncMicBadgeAndButton();
     }
   }, { passive: true });
+
+  if (el.gainSlider) {
+    el.gainSlider.addEventListener('input', () => applyUserGain(el.gainSlider.value, true));
+  }
+  if (el.btnGainReset) {
+    el.btnGainReset.addEventListener('click', () => applyUserGain(1.0, true));
+  }
 
   el.chkAuto.addEventListener('change', () => {
     state.autoString = el.chkAuto.checked;
     state.inTuneSince = 0;
+    state.lockedForCurrentPluck = false;
     audio.setTargetString(state.autoString ? 0 : state.selectedString);
     stabilizer.clearPitchWindow();
   });
@@ -225,7 +288,7 @@ function bindEvents() {
         audio.playStringReference(strObj.freq);
         el.freqDisplay.textContent = `${num}번줄 기준음 ${strObj.freq.toFixed(1)} Hz`;
       }
-      if (!audio.isListening) {
+      if (!audio.isListening || !audio.hasLiveTrack() || !audio.isContextRunning()) {
         activateMicrophone();
       }
     });
@@ -236,11 +299,18 @@ function bindEvents() {
       const nextMode = tab.dataset.mode;
       if (nextMode === state.mode) return;
       state.mode = nextMode;
+      if (nextMode === 'chromatic') {
+        audio.setTargetString(0);
+      } else {
+        audio.setTargetString(state.autoString ? 0 : state.selectedString);
+      }
       audio.setMode(nextMode);
       el.modeTabs.forEach((t) => t.classList.toggle('is-active', t === tab));
       state.inTuneSince = 0;
       state.lockedForCurrentPluck = false;
+      state.lastActiveNoteKey = '';
       stabilizer.reset();
+      pitchCanvas.reset();
       renderCurrentStage();
     });
   });
@@ -254,9 +324,7 @@ function bindEvents() {
   el.btnVibrate.addEventListener('click', () => {
     state.vibrateEnabled = !state.vibrateEnabled;
     el.btnVibrate.classList.toggle('is-on', state.vibrateEnabled);
-    if (state.vibrateEnabled && navigator.vibrate) {
-      navigator.vibrate(25);
-    }
+    if (state.vibrateEnabled && navigator.vibrate) navigator.vibrate(25);
   });
 
   el.btnResetTuned.addEventListener('click', () => {
@@ -265,44 +333,23 @@ function bindEvents() {
     updateStringSelectionUI(false);
   });
 
-  el.btnGuide.addEventListener('click', () => el.guideModal.classList.remove('is-hidden'));
-  el.btnCloseGuide.addEventListener('click', () => closeGuide());
-  el.btnConfirmGuide.addEventListener('click', () => {
-    closeGuide();
-    if (!audio.isListening) activateMicrophone();
-  });
-
-  document.addEventListener('visibilitychange', () => {
-    if (document.visibilityState === 'visible' && audio.isListening) {
-      audio.ensureContext();
-      requestWakeLock();
+  document.addEventListener('visibilitychange', async () => {
+    if (document.visibilityState === 'visible') {
+      if (audio.isListening && audio.hasLiveTrack()) {
+        await audio.ensureContext();
+        syncMicBadgeAndButton();
+        requestWakeLock();
+      } else if (audio.isListening && !audio.hasLiveTrack()) {
+        audio.stopMicrophone();
+        syncMicBadgeAndButton('마이크 일시중단 · 터치하여 다시 켜기', '일시정지');
+      }
     }
   });
-}
-
-function closeGuide() {
-  el.guideModal.classList.add('is-hidden');
-  try {
-    localStorage.setItem('joonoo_guitar_tuner_seen_guide', '1');
-  } catch (_) {
-    // ignore
-  }
-}
-
-function checkInitialTutorial() {
-  try {
-    if (!localStorage.getItem('joonoo_guitar_tuner_seen_guide')) {
-      el.guideModal.classList.remove('is-hidden');
-    }
-  } catch (_) {
-    // ignore
-  }
 }
 
 function handleWorkletPitch(rawPitch) {
   if (!audio.isListening) return;
   const now = performance.now();
-  // 완료 차임벨('띵!') 재생 직후 260ms 역유입 구간은 기존 상태 유지
   if (audio.isChimeActive(now)) return;
 
   const opts = {
@@ -312,10 +359,8 @@ function handleWorkletPitch(rawPitch) {
   };
   const formatted = formatPitchReading(rawPitch, opts);
   const reading = stabilizer.process(formatted, now, opts);
+  levelMeter.update(reading, now);
   handlePitchReading(reading, now);
-  if (document.hidden) {
-    pitchCanvas.render(now);
-  }
 }
 
 function runFallbackDspTick() {
@@ -325,17 +370,33 @@ function runFallbackDspTick() {
 
   const frame = audio.readTimeDomainBuffer();
   if (!frame) return;
+  const elapsedSec = state.lastFallbackAt > 0 ? (now - state.lastFallbackAt) / 1000 : 0.025;
+  state.lastFallbackAt = now;
+
+  const spl = fallbackSpl.analyze(frame.buffer, frame.sampleRate, {
+    totalGain: audio.getTotalPreampGain(state.mode),
+    isTracking: state.lastDetectedAt > 0 && now - state.lastDetectedAt < 350,
+    mode: state.mode,
+    elapsedSec,
+  });
   const opts = {
     mode: state.mode,
     autoString: state.autoString,
     lockedStringNumber: state.selectedString,
   };
-  const rawReading = analyzeGuitarPitch(frame.buffer, frame.sampleRate, opts);
+  const rawReading = spl.gateOpen
+    ? analyzeGuitarPitch(frame.buffer, frame.sampleRate, opts)
+    : { detected: false, rms: spl.hopRms, confidence: 0 };
+  Object.assign(rawReading, {
+    snrDb: spl.snrDb,
+    meterLevel: spl.meterLevel,
+    noiseFloorNorm: spl.noiseFloorNorm,
+    isAttack: spl.isAttack,
+    isClipped: spl.isClipped,
+  });
   const reading = stabilizer.process(rawReading, now, opts);
+  levelMeter.update(reading, now);
   handlePitchReading(reading, now);
-  if (document.hidden) {
-    pitchCanvas.render(now);
-  }
 }
 
 function renderLoop(now) {
@@ -345,7 +406,7 @@ function renderLoop(now) {
 
 function handlePitchReading(reading, now) {
   if (!reading.detected) {
-    if (state.lastDetectedAt > 0 && now - state.lastDetectedAt > 450) {
+    if (state.lastDetectedAt > 0 && now - state.lastDetectedAt > 360) {
       state.inTuneSince = 0;
       state.lockedForCurrentPluck = false;
     }
@@ -353,9 +414,7 @@ function handlePitchReading(reading, now) {
       state.lastDetectedAt = 0;
       el.freqDisplay.textContent = '줄을 튕겨 주세요';
       el.targetNoteDisplay.classList.remove('is-tuned');
-      if (state.mode !== 'chromatic') {
-        updateStringSelectionUI(false);
-      }
+      if (state.mode !== 'chromatic') updateStringSelectionUI(false);
     }
     pitchCanvas.pushReading(reading, false);
     return;
@@ -363,17 +422,11 @@ function handlePitchReading(reading, now) {
 
   state.lastDetectedAt = now;
 
+  // 1) 줄/음 변경 여부를 정음 유지시간(inTuneSince) 적산 이전에 먼저 검사해 0ms 즉시 오판 차단
   let currentKey = '';
   if (state.mode === 'chromatic') {
     const chr = reading.chromatic;
     currentKey = `${chr.noteName}${chr.octave}`;
-    el.noteMain.textContent = chr.noteName;
-    el.noteSup.textContent = `${chr.octave}`;
-    el.freqDisplay.textContent = `${reading.frequency.toFixed(1)} Hz`;
-
-    el.chromaticStage.querySelectorAll('.chromatic-note-btn').forEach((btn) => {
-      btn.classList.toggle('is-active', Number(btn.dataset.noteIndex) === chr.noteIndex);
-    });
   } else {
     const str = reading.stringInfo;
     currentKey = str.id;
@@ -382,21 +435,38 @@ function handlePitchReading(reading, now) {
       state.inTuneSince = 0;
       state.lockedForCurrentPluck = false;
     }
-    el.freqDisplay.textContent = `${str.number}번줄 · ${reading.frequency.toFixed(1)} Hz`;
   }
-
-  // 시간 기반 정음 확정: ±2.5c 안에 280ms 이상 steady하게 머물 때만 체크 확정 (스쳐 지나갈 때 0 붙음 방지)
-  if (reading.inTune) {
-    if (state.inTuneSince === 0) {
-      state.inTuneSince = now;
-    }
-  } else {
+  if (state.lastActiveNoteKey && state.lastActiveNoteKey !== currentKey) {
     state.inTuneSince = 0;
     state.lockedForCurrentPluck = false;
   }
+  state.lastActiveNoteKey = currentKey;
+
+  // 스피커 기준음 재생 중에는 역유입 신호로 정음 완료 도장이 찍히지 않도록 보류
+  const refPlaying = audio.isReferencePlaying(now);
+  if (reading.inTune && !refPlaying) {
+    if (state.inTuneSince === 0) state.inTuneSince = now;
+  } else {
+    state.inTuneSince = 0;
+    if (!reading.inTune) state.lockedForCurrentPluck = false;
+  }
 
   const heldMs = state.inTuneSince > 0 ? now - state.inTuneSince : 0;
-  const isLockedNow = reading.inTune && (heldMs >= 280 || state.lockedForCurrentPluck);
+  const isLockedNow = !refPlaying && reading.inTune && (heldMs >= 280 || state.lockedForCurrentPluck);
+  const deltaText = formatDeltaHzLabel(reading.deltaHz, isLockedNow);
+
+  if (state.mode === 'chromatic') {
+    const chr = reading.chromatic;
+    el.noteMain.textContent = chr.noteName;
+    el.noteSup.textContent = `${chr.octave}`;
+    el.freqDisplay.textContent = `${reading.frequency.toFixed(1)} Hz${deltaText}`;
+    el.chromaticStage.querySelectorAll('.chromatic-note-btn').forEach((btn) => {
+      btn.classList.toggle('is-active', Number(btn.dataset.noteIndex) === chr.noteIndex);
+    });
+  } else {
+    const str = reading.stringInfo;
+    el.freqDisplay.textContent = `${str.number}번줄 · ${reading.frequency.toFixed(1)} Hz${deltaText}`;
+  }
 
   if (isLockedNow && (!state.lockedForCurrentPluck || currentKey !== state.lastLockedKey || now - state.lastLockedAt > 2400)) {
     state.lockedForCurrentPluck = true;
@@ -424,22 +494,6 @@ function handlePitchReading(reading, now) {
   }
 
   pitchCanvas.pushReading(reading, isLockedNow);
-}
-
-function registerServiceWorker() {
-  if ('serviceWorker' in navigator && location.protocol.startsWith('http')) {
-    const hadController = Boolean(navigator.serviceWorker.controller);
-    let refreshing = false;
-    navigator.serviceWorker.addEventListener('controllerchange', () => {
-      if (!hadController || refreshing) return;
-      refreshing = true;
-      window.location.reload();
-    });
-    navigator.serviceWorker
-      .register('./sw.js?v=10')
-      .then((reg) => reg.update().catch(() => {}))
-      .catch(() => {});
-  }
 }
 
 init();

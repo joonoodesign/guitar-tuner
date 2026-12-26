@@ -1,11 +1,11 @@
 /**
- * MPM 기반 기타 피치 분석 & 음정 매핑 모듈 (v8)
+ * MPM 기반 기타 피치 분석 & 음정 매핑 모듈 (v11)
  * - 순수 JS O(N log N) MPM 코어(js/mpm-core.js) 래핑
- * - AudioWorklet 측정 결과를 바로 음정/줄 정보로 변환하는 formatPitchReading 제공
- * - 기존 회귀 테스트 호환(ensurePitchEngine, detectPitchYIN, analyzeGuitarPitch) 유지
+ * - AudioWorklet 소음측정(SPL: snrDb, meterLevel, noiseFloorNorm, isAttack, isClipped) 메타데이터 보존 전달
+ * - 기존 회귀 테스트 호환(ensurePitchEngine, detectPitchYIN, analyzeGuitarPitch) 100% 유지
  */
 
-import { detectPitchMPM } from './mpm-core.js?v=20261226_10';
+import { detectPitchMPM } from './mpm-core.js?v=20261226_11';
 
 export const A4_FREQ = 440.0;
 
@@ -22,9 +22,6 @@ export const GUITAR_STRINGS = [
 
 export const IN_TUNE_CENTS = 2.5;
 
-/**
- * 순수 JS MPM 엔진은 별도 WASM 로딩이 필요 없어 즉시 준비 완료
- */
 export async function ensurePitchEngine() {
   return true;
 }
@@ -100,9 +97,6 @@ export function findNearestGuitarString(freq) {
   return best;
 }
 
-/**
- * AudioWorklet 또는 직접 버퍼 분석에서 나온 원시 피치 측정값을 UI/안정화용 표준 객체로 변환
- */
 export function formatPitchReading(pitch, config = {}) {
   const {
     mode = 'acoustic',
@@ -111,8 +105,22 @@ export function formatPitchReading(pitch, config = {}) {
     inTuneCents = IN_TUNE_CENTS,
   } = config;
 
+  const splMeta = {
+    snrDb: pitch && typeof pitch.snrDb === 'number' ? pitch.snrDb : undefined,
+    meterLevel: pitch && typeof pitch.meterLevel === 'number' ? pitch.meterLevel : undefined,
+    noiseFloorNorm: pitch && typeof pitch.noiseFloorNorm === 'number' ? pitch.noiseFloorNorm : undefined,
+    isAttack: Boolean(pitch && pitch.isAttack),
+    isClipped: Boolean(pitch && pitch.isClipped),
+    phaseLocked: Boolean(pitch && pitch.phaseLocked),
+  };
+
   if (!pitch || !pitch.detected) {
-    return { detected: false, rms: pitch ? pitch.rms : 0 };
+    return {
+      detected: false,
+      rms: pitch ? pitch.rms : 0,
+      confidence: pitch && typeof pitch.confidence === 'number' ? pitch.confidence : 0,
+      ...splMeta,
+    };
   }
 
   if (mode === 'chromatic') {
@@ -133,6 +141,7 @@ export function formatPitchReading(pitch, config = {}) {
       coachingText: getCoachingText(direction, chr.cents),
       chromatic: chr,
       stringInfo: null,
+      ...splMeta,
     };
   }
 
@@ -158,6 +167,7 @@ export function formatPitchReading(pitch, config = {}) {
     coachingText: getCoachingText(direction, cents),
     stringInfo,
     chromatic: null,
+    ...splMeta,
   };
 }
 

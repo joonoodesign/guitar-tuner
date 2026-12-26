@@ -12,7 +12,7 @@
   <link rel="manifest" href="./manifest.json" />
   <link rel="icon" type="image/svg+xml" href="./icons/icon.svg" />
   <link rel="apple-touch-icon" href="./icons/icon-192.png" />
-  <link rel="stylesheet" href="./css/style.css?v=20261226_10" />
+  <link rel="stylesheet" href="./css/style.css?v=20261226_11" />
 </head>
 <body>
   <main class="app-shell" id="appShell">
@@ -23,7 +23,7 @@
           <span class="brand-logo">guitar<span class="brand-accent">tuner</span></span>
           <span class="mic-badge" id="micBadge" title="마이크 상태">대기중</span>
         </div>
-        <div class="brand-sub" id="tuningSubLabel">기타 6현 표준 · EADGBE · v10</div>
+        <div class="brand-sub" id="tuningSubLabel">기타 6현 표준 · EADGBE · v11</div>
       </div>
 
       <div class="top-controls">
@@ -62,17 +62,39 @@
       <button type="button" class="mode-tab" data-mode="chromatic">크로매틱</button>
     </nav>
 
-    <!-- 3. 상단 실시간 피치 게이지 (좌우 숫자 버블 + 흐르는 꼬리선) -->
+    <!-- 2-1. 마이크 선형 게인 조절 슬라이더 & 실시간 바닥소음/신호(SNR) 레벨 미터 -->
+    <div class="gain-bar" aria-label="마이크 게인 및 소음·신호 레벨">
+      <button type="button" class="gain-reset-btn" id="btnGainReset" title="터치하면 기본 게인(1.0x)으로 초기화됩니다">
+        게인 <strong id="gainValueText">1.0x</strong>
+      </button>
+      <input
+        type="range"
+        class="gain-slider"
+        id="gainSlider"
+        min="0.3"
+        max="3.0"
+        step="0.1"
+        value="1.0"
+        aria-label="마이크 입력 감도(게인) 조절"
+      />
+      <div class="level-pill" id="levelPill" title="흰 선: 현재 방 바닥소음 / 막대: 입력 신호 크기">
+        <div class="level-track">
+          <div class="level-fill" id="levelFillBar"></div>
+          <div class="level-floor" id="levelFloorBar"></div>
+        </div>
+        <span class="level-status" id="levelStatusText">대기</span>
+      </div>
+    </div>
+
+    <!-- 3. 상단 실시간 피치 게이지 -->
     <section class="meter-section" aria-label="실시간 음정 게이지">
       <canvas id="pitchCanvas"></canvas>
 
-      <!-- 마이크 시작 버튼 오버레이 (권한 활성화 전 또는 일시정지 시) -->
       <button type="button" class="mic-start-pill" id="btnStartMic">
         <span class="mic-dot"></span>
         <span id="micStartText">터치하여 튜닝 시작 (마이크 켜기)</span>
       </button>
 
-      <!-- 중앙 현재 타겟 음이름 및 주파수 -->
       <div class="target-note-box">
         <div class="target-note" id="targetNoteDisplay">
           <span id="noteMain">E</span><sup id="noteSup">2</sup>
@@ -108,7 +130,7 @@
     </div>
   </main>
 
-  <!-- 10초 핵심 튜닝 가이드 모달 (참고 쇼츠 영상 핵심 요약) -->
+  <!-- 10초 핵심 튜닝 가이드 모달 -->
   <div class="modal-backdrop is-hidden" id="guideModal" role="dialog" aria-modal="true" aria-labelledby="guideTitle">
     <div class="modal-card">
       <div class="modal-header">
@@ -121,26 +143,22 @@
           <span>가장 굵은 맨 위 줄이 좌측 아래 <b>E</b>(6번줄), 가장 가는 맨 아래 줄이 우측 아래 <b>E</b>(1번줄)입니다.</span>
         </li>
         <li>
-          <strong>② 낮음(좌측 -숫자) → 줄 조이기</strong>
-          <span>원에 <b>-숫자(음조 올리기)</b>가 뜨면 음이 낮으므로 헤드 페그를 감아 조여 주세요.</span>
+          <strong>② 낮음(좌측 -숫자) → 줄 조이기 / 높음(우측 +숫자) → 줄 풀기</strong>
+          <span>바늘이 <b>0</b>에 가까워지도록 페그를 천천히 돌리면 평균 음정을 따라 실시간으로 0에 수렴합니다.</span>
         </li>
         <li>
-          <strong>③ 높음(우측 +숫자) → 줄 풀기</strong>
-          <span>원에 <b>+숫자(음조 낮추기)</b>가 뜨면 음이 높으므로 페그를 풀어 낮춰 주세요.</span>
+          <strong>③ 게인(감도) 슬라이더 &amp; 소음 미터</strong>
+          <span>소리가 잘 안 잡히면 <b>게인</b>을 올리고(우측 막대 <b>적정</b>), 주변이 시끄럽거나 <b>과다</b>가 뜨면 낮춰 주세요. <b>게인 1.0x</b> 버튼을 누르면 기본값으로 돌아옵니다.</span>
         </li>
         <li>
-          <strong>④ 초록 체크(✓) + '띵!' 소리가 나면 완성!</strong>
-          <span><b>자동</b>을 켜두면 튕기는 줄을 알아서 찾고, 알파벳 원(D·A·E·G·B·E)을 누르면 실제 기타 기준음을 귀로 들을 수 있습니다.</span>
-        </li>
-        <li>
-          <strong>📱 휴대폰 앱으로 설치하기</strong>
-          <span>브라우저 메뉴에서 <b>[홈 화면에 추가]</b>를 누르면 언제든 전체화면 앱으로 바로 켜집니다.</span>
+          <strong>④ 초록 LED + '띵!' 소리가 나면 완성!</strong>
+          <span>알파벳 원(D·A·E·G·B·E)을 누르면 해당 줄의 정밀 기타 기준음을 귀로 들을 수 있습니다.</span>
         </li>
       </ul>
       <button type="button" class="modal-confirm-btn" id="btnConfirmGuide">바로 튜닝 시작하기</button>
     </div>
   </div>
 
-  <script type="module" src="./js/app.js?v=20261226_10"></script>
+  <script type="module" src="./js/app.js?v=20261226_11"></script>
 </body>
 </html>

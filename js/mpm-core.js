@@ -1,5 +1,5 @@
 /**
- * 순수 JS O(N log N) MPM (McLeod Pitch Method) 피치 검출 코어 (v8)
+ * 순수 JS O(N log N) MPM (McLeod Pitch Method) 피치 검출 코어 (v11)
  * - Philip McLeod "A Smarter Way to Find Pitch" (NSDF + 첫 핵심 피크 선택 + 포물선 보간)
  * - 제로 의존성 순수 ES 모듈: AudioWorklet 오디오 스레드 & 메인 스레드 양쪽에서 동일 실행
  * - 진폭 불변(Amplitude-Invariant) NSDF 기반으로 억지 과증폭 없이 1~6현 및 저음량 감쇠 정밀 검출

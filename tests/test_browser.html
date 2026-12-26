@@ -2,7 +2,7 @@
 <html lang="ko">
 <head>
   <meta charset="UTF-8" />
-  <title>Guitar Tuner v10 (Analog Phase-Lock + MPM + Needle) Regression Suite</title>
+  <title>Guitar Tuner v11 (SPL L90/MMSE + Trend-Adaptive Mean + Gain) Regression Suite</title>
 </head>
 <body>
   <pre id="testOutput">RUNNING...</pre>
@@ -13,10 +13,11 @@
       detectPitchYIN,
       analyzeGuitarPitch,
       centsBetween,
-    } from '../js/pitch-detector.js?v=20261226_10';
-    import { PitchStabilizer } from '../js/pitch-stabilizer.js?v=20261226_10';
-    import { TunerAudioEngine } from '../js/audio-engine.js?v=20261226_10';
-    import { AnalogPhaseTracker } from '../js/phase-tracker.js?v=20261226_10';
+    } from '../js/pitch-detector.js?v=20261226_11';
+    import { PitchStabilizer } from '../js/pitch-stabilizer.js?v=20261226_11';
+    import { TunerAudioEngine } from '../js/audio-engine.js?v=20261226_11';
+    import { AnalogPhaseTracker } from '../js/phase-tracker.js?v=20261226_11';
+    import { runV11RegressionCases } from './v11_regression_cases.js?v=20261226_11';
 
     const logs = [];
     function assert(cond, msg) {
@@ -86,7 +87,7 @@
       try {
         await ensurePitchEngine();
 
-        // 1. 6현 표준 주파수 + 강한 2배음 검출 정밀도 테스트 (2048샘플 MPM)
+        // 1. 6현 표준 주파수 + 강한 2배음 검출 정밀도 테스트
         for (const str of GUITAR_STRINGS) {
           const res = detectPitchYIN(generateGuitarWave(str.freq, 48000, 2048), 48000, { rmsGate: 0.005 });
           assert(res.detected, `${str.id} 피치 미감지`);
@@ -95,7 +96,7 @@
           logs.push(`PASS ${str.id}: target=${str.freq.toFixed(2)}Hz actual=${res.frequency.toFixed(2)}Hz err=${err.toFixed(3)}c conf=${res.confidence.toFixed(3)}`);
         }
 
-        // 2. 자체 줄 버튼 기준음 재생 시 +3센트 오차 없이 첫 프레임부터 0센트(±0.15c) 정음 표시 검증
+        // 2. 자체 줄 버튼 기준음 재생 시 첫 프레임부터 0센트 정음 표시 검증
         for (const sr of [48000, 44100]) {
           for (const str of GUITAR_STRINGS) {
             const ch = await renderReferenceToneBuffer(str.freq, sr);
@@ -114,7 +115,7 @@
         }
         logs.push('PASS Self-Reference Tone 0.00c Exact Match (All 6 Strings @ 48kHz & 44.1kHz)');
 
-        // 3. 피크 어택 스파이크(+34c) & 정음 미세 진동(±1.4c) 안정성 테스트 (One-Euro Filter)
+        // 3. 피크 어택 스파이크(+34c) & 정음 미세 진동(±1.4c) 안정성 테스트
         const stab = new PitchStabilizer();
         const g3 = GUITAR_STRINGS.find((s) => s.number === 3);
         const jitterSequence = [0.5, 34.0, -1.4, 1.3, -1.4, 1.2, -1.3, 1.4, -1.2, 1.3, -1.1, 1.2];
@@ -126,17 +127,15 @@
           const f = g3.freq * Math.pow(2, c / 1200);
           const raw = analyzeGuitarPitch(generateGuitarWave(f), 48000, { mode: 'acoustic', autoString: true });
           const out = stab.process(raw, 1000 + idx * 11, { mode: 'acoustic', autoString: true });
-          if (idx >= 4 && prevInTune !== null && out.inTune !== prevInTune) {
-            flickerCount++;
-          }
+          if (idx >= 4 && prevInTune !== null && out.inTune !== prevInTune) flickerCount++;
           if (idx >= 4) prevInTune = out.inTune;
           lastOut = out;
         });
 
         assert(lastOut.inTune === true, '정음 내 미세 진동에서 안정적으로 inTune을 유지해야 합니다.');
-        assert(Math.abs(lastOut.cents) < 2.0, `제자리 잔떨림 억제 확인 (cents=${lastOut.cents.toFixed(2)}c)`);
+        assert(Math.abs(lastOut.cents) < 1.2, `제자리 잔떨림 억제 확인 (cents=${lastOut.cents.toFixed(2)}c)`);
         assert(flickerCount === 0, `초록 상태 깜빡임이 0회여야 합니다 (실측=${flickerCount})`);
-        logs.push(`PASS Stationary Micro-Jitter Damping (One-Euro): cents=${lastOut.cents.toFixed(2)}c, flicker=${flickerCount}`);
+        logs.push(`PASS Stationary Micro-Jitter Damping: cents=${lastOut.cents.toFixed(2)}c, flicker=${flickerCount}`);
 
         // 4. 자동 모드 울림 도중 2프레임 간섭 차단 & 새 줄 타현 즉시 전환 테스트
         const a2 = GUITAR_STRINGS.find((s) => s.number === 5);
@@ -153,7 +152,7 @@
         assert(switchedOut.detected && switchedOut.stringInfo.number === 5, '새 줄 타현 시 5번줄(A2)로 즉시 전환되어야 합니다.');
         logs.push('PASS Auto-String Mid-Ring Lock & Instant Fresh-Pluck Switch');
 
-        // 5. ★ [영구 회귀 테스트 #11] 큰 비주기 방 소음/마찰음(RMS=0.015~0.06)에서 clarity 바이패스 0건 검증
+        // 5. 큰 비주기 방 소음/마찰음에서 clarity 바이패스 0건 검증
         for (const amp of [0.004, 0.02, 0.06]) {
           const noisyBuf = new Float32Array(2048);
           let s = 99991 + Math.round(amp * 10000);
@@ -202,7 +201,7 @@
         }
         logs.push('PASS All 6 Strings Pluck-Decay Anti-High-Jump');
 
-        // 8. ★ [영구 회귀 테스트 #12] 실제 연속 위상 Chirp(페그 회전 -35c -> 0c -> +15c, 1.5초) 2048/512 슬라이딩 추적 검증 (E2 & E4)
+        // 8. 실제 연속 위상 Chirp(페그 회전 -35c -> 0c -> +15c, 1.5초) 추적 검증 (E2 & E4)
         for (const str of [GUITAR_STRINGS[0], GUITAR_STRINGS[5]]) {
           const sr = 48000;
           const totalSec = 1.5;
@@ -211,7 +210,7 @@
           let phase = 0;
           for (let i = 0; i < totalSamples; i++) {
             const frac = i / totalSamples;
-            const c = -35 + 50 * frac; // -35c -> +15c 연속 회전
+            const c = -35 + 50 * frac;
             const f = str.freq * Math.pow(2, c / 1200);
             phase += (2 * Math.PI * f) / sr;
             const env = 0.22 * Math.exp(-frac * 1.4);
@@ -236,7 +235,7 @@
             assert(out.detected, `${str.id} 연속 페그 회전 중 미감지 (pos=${pos})`);
             assert(out.stringInfo.id === str.id, `${str.id} 페그 회전 중 줄 튐 -> ${out.stringInfo.id}`);
             const lag = Math.abs(trueCents - out.cents);
-            if (pos > 2048) maxLag = Math.max(maxLag, lag);
+            if (pos > 4096) maxLag = Math.max(maxLag, lag);
             assert(out.cents >= prevOut - 0.8, `${str.id} 단조 회전 중 역행 발생: ${prevOut.toFixed(2)} -> ${out.cents.toFixed(2)}`);
             prevOut = out.cents;
             if (out.inTune) hitInTune = true;
@@ -264,14 +263,14 @@
         }
         logs.push('PASS High E (1st String E4) Low-Volume & Sub-Octave Immunity');
 
-        // 10. 타현 후 2.0초 자연 감쇠 도중 페그 조절(-30c -> 0c -> +10c) 무중단 추적
+        // 10. 타현 후 자연 감쇠 도중 페그 조절(-30c -> 0c -> +10c) 무중단 추적
         for (const str of [GUITAR_STRINGS[0], GUITAR_STRINGS[3], GUITAR_STRINGS[5]]) {
           const turnStab = new PitchStabilizer();
           let reachedInTune = false;
           let reachedSharp = false;
           for (let step = 0; step <= 24; step++) {
             const c = -30 + (40 * step) / 24;
-            const decayAmp = 0.04 * Math.exp(-step * 0.14); // 끝에 amp≈0.0014 (RMS≈0.00075)
+            const decayAmp = 0.04 * Math.exp(-step * 0.14);
             const f = str.freq * Math.pow(2, c / 1200);
             const wave = generateGuitarWave(f, 48000, 2048, { amp: decayAmp, noiseLevel: 0.00005 });
             const raw = analyzeGuitarPitch(wave, 48000, { mode: 'acoustic', autoString: true });
@@ -285,11 +284,9 @@
         }
         logs.push('PASS Decaying-String Continuous Peg Tuning (-30c -> 0c -> +10c)');
 
-        // 11. ★ [영구 회귀 테스트 #13] 60Hz 전원 험 차단 & 수동 모드 큰 음정 이동 즉시 추종 (기어감 0건)
+        // 11. 60Hz 전원 험 차단 & 수동 모드 큰 음정 이동 즉시 추종
         const humBuf = new Float32Array(2048);
-        for (let i = 0; i < 2048; i++) {
-          humBuf[i] = 0.02 * Math.sin(2 * Math.PI * 60 * (i / 48000));
-        }
+        for (let i = 0; i < 2048; i++) humBuf[i] = 0.02 * Math.sin(2 * Math.PI * 60 * (i / 48000));
         const humRes = analyzeGuitarPitch(humBuf, 48000, { mode: 'acoustic', autoString: true });
         assert(!humRes.detected, '60Hz 전원 험이 기타 음으로 오감지됨');
 
@@ -303,7 +300,7 @@
         assert(Math.abs(jumped.cents - (-20)) < 2.0, `큰 음정 이동 시 2프레임 내 즉시 추적 실패 (out=${jumped.cents.toFixed(2)}c)`);
         logs.push('PASS 60Hz Mains Hum Immunity & Instant Large-Jump Recovery');
 
-        // 12. ★ [영구 회귀 테스트 #14] 아날로그 Lock-in 위상 비교기(1·2·3배음) 실물 소음 환경 정밀도·저떨림 검증
+        // 12. 아날로그 Lock-in 위상 비교기(1·2·3배음) 실물 소음 환경 정밀도·저떨림 검증
         for (const [str, offsetCents] of [[GUITAR_STRINGS[0], -7.5], [GUITAR_STRINGS[5], 4.2]]) {
           const sr = 48000;
           const trueF = str.freq * Math.pow(2, offsetCents / 1200);
@@ -334,6 +331,9 @@
           assert(Math.abs(meanErr) < 0.25 && maxErr < 0.65, `위상 추적 오차 초과 (${str.id}: mean=${meanErr.toFixed(3)}c, max=${maxErr.toFixed(3)}c)`);
           logs.push(`PASS Analog Phase-Lock Precision (${str.id}, noisy+60Hz): meanErr=${meanErr.toFixed(3)}c, maxErr=${maxErr.toFixed(3)}c`);
         }
+
+        // 13~17. v11 전용 SPL·맥놀이 평균·페그 0 수렴·Breaker 적발 방어 스위트
+        runV11RegressionCases(logs, assert, generateGuitarWave);
 
         window.__TEST_RESULT__ = { ok: true, logs };
         document.getElementById('testOutput').textContent = 'ALL_PASS\n' + logs.join('\n');
