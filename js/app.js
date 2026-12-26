@@ -11,16 +11,17 @@ import {
   formatPitchReading,
   ensurePitchEngine,
   A4_FREQ,
-} from './pitch-detector.js?v=20261226_8';
-import { PitchStabilizer } from './pitch-stabilizer.js?v=20261226_8';
-import { TunerAudioEngine } from './audio-engine.js?v=20261226_8';
-import { TunerPitchCanvas } from './tuner-canvas.js?v=20261226_8';
-import { renderHeadstockSVG, renderChromaticWheelHTML } from './headstock-svg.js?v=20261226_8';
+} from './pitch-detector.js?v=20261226_9';
+import { PitchStabilizer } from './pitch-stabilizer.js?v=20261226_9';
+import { TunerAudioEngine } from './audio-engine.js?v=20261226_9';
+import { TunerPitchCanvas } from './tuner-canvas.js?v=20261226_9';
+import { renderHeadstockSVG, renderChromaticWheelHTML } from './headstock-svg.js?v=20261226_9';
 
-const APP_VERSION = 'v8';
+const APP_VERSION = 'v9';
 
 const state = {
   mode: 'acoustic',
+  displayStyle: 'analog',
   autoString: true,
   selectedString: 6,
   soundEnabled: true,
@@ -43,6 +44,7 @@ const el = {
   tuningSubLabel: document.getElementById('tuningSubLabel'),
   btnSound: document.getElementById('btnSound'),
   btnVibrate: document.getElementById('btnVibrate'),
+  btnStyleToggle: document.getElementById('btnStyleToggle'),
   btnGuide: document.getElementById('btnGuide'),
   chkAuto: document.getElementById('chkAuto'),
   autoSwitchWrap: document.getElementById('autoSwitchWrap'),
@@ -193,8 +195,18 @@ function bindEvents() {
   el.chkAuto.addEventListener('change', () => {
     state.autoString = el.chkAuto.checked;
     state.inTuneSince = 0;
+    audio.setTargetString(state.autoString ? 0 : state.selectedString);
     stabilizer.clearPitchWindow();
   });
+
+  if (el.btnStyleToggle) {
+    el.btnStyleToggle.addEventListener('click', () => {
+      state.displayStyle = state.displayStyle === 'analog' ? 'bubble' : 'analog';
+      pitchCanvas.setDisplayStyle(state.displayStyle);
+      el.btnStyleToggle.textContent = state.displayStyle === 'analog' ? '바늘' : '버블';
+      el.btnStyleToggle.classList.toggle('is-on', state.displayStyle === 'analog');
+    });
+  }
 
   el.stringBtns.forEach((btn) => {
     btn.addEventListener('click', () => {
@@ -204,6 +216,7 @@ function bindEvents() {
       el.chkAuto.checked = false;
       state.inTuneSince = 0;
       state.lockedForCurrentPluck = false;
+      audio.setTargetString(num);
       stabilizer.setManualString(num);
       updateStringSelectionUI(false);
 
@@ -423,7 +436,7 @@ function registerServiceWorker() {
       window.location.reload();
     });
     navigator.serviceWorker
-      .register('./sw.js?v=8')
+      .register('./sw.js?v=9')
       .then((reg) => reg.update().catch(() => {}))
       .catch(() => {});
   }

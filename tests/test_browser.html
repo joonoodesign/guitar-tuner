@@ -2,7 +2,7 @@
 <html lang="ko">
 <head>
   <meta charset="UTF-8" />
-  <title>Guitar Tuner v8 (AudioWorklet + MPM + One-Euro) Regression Suite</title>
+  <title>Guitar Tuner v9 (Analog Phase-Lock + MPM + Needle) Regression Suite</title>
 </head>
 <body>
   <pre id="testOutput">RUNNING...</pre>
@@ -13,9 +13,10 @@
       detectPitchYIN,
       analyzeGuitarPitch,
       centsBetween,
-    } from '../js/pitch-detector.js?v=20261226_8';
-    import { PitchStabilizer } from '../js/pitch-stabilizer.js?v=20261226_8';
-    import { TunerAudioEngine } from '../js/audio-engine.js?v=20261226_8';
+    } from '../js/pitch-detector.js?v=20261226_9';
+    import { PitchStabilizer } from '../js/pitch-stabilizer.js?v=20261226_9';
+    import { TunerAudioEngine } from '../js/audio-engine.js?v=20261226_9';
+    import { AnalogPhaseTracker } from '../js/phase-tracker.js?v=20261226_9';
 
     const logs = [];
     function assert(cond, msg) {
@@ -301,6 +302,38 @@
         const jumped = jumpStab.process(analyzeGuitarPitch(generateGuitarWave(fMid), 48000, { mode: 'acoustic', autoString: false, lockedStringNumber: 6 }), 20022, { mode: 'acoustic', autoString: false, lockedStringNumber: 6 });
         assert(Math.abs(jumped.cents - (-20)) < 2.0, `큰 음정 이동 시 2프레임 내 즉시 추적 실패 (out=${jumped.cents.toFixed(2)}c)`);
         logs.push('PASS 60Hz Mains Hum Immunity & Instant Large-Jump Recovery');
+
+        // 12. ★ [영구 회귀 테스트 #14] 아날로그 Lock-in 위상 비교기(1·2·3배음) 실물 소음 환경 정밀도·저떨림 검증
+        for (const [str, offsetCents] of [[GUITAR_STRINGS[0], -7.5], [GUITAR_STRINGS[5], 4.2]]) {
+          const sr = 48000;
+          const trueF = str.freq * Math.pow(2, offsetCents / 1200);
+          const total = 2048 + 512 * 12;
+          const sig = new Float32Array(total);
+          let seed = 424242;
+          const rand = () => { seed = (seed * 16807) % 2147483647; return (seed / 2147483647) * 2 - 1; };
+          for (let i = 0; i < total; i++) {
+            const t = i / sr;
+            sig[i] = 0.14 * (0.45 * Math.sin(2 * Math.PI * trueF * t) + 0.90 * Math.sin(4 * Math.PI * trueF * t + 0.3) + 0.45 * Math.sin(6 * Math.PI * trueF * t + 0.7))
+              + 0.012 * rand()
+              + 0.015 * Math.sin(2 * Math.PI * 60 * t);
+          }
+          const tracker = new AnalogPhaseTracker(2048, 512);
+          const errs = [];
+          for (let step = 0; step < 12; step++) {
+            const win = sig.subarray(step * 512, step * 512 + 2048);
+            const mpm = detectPitchYIN(win, sr, { rmsGate: 0.001, minFreq: 68 });
+            assert(mpm.detected, `PhaseTracker 테스트 중 MPM 미감지 (${str.id})`);
+            const res = tracker.track(win, sr, str.freq, mpm.frequency);
+            if (step >= 2) {
+              assert(res.locked, `아날로그 위상 락 실패 (${str.id}, step=${step})`);
+              errs.push(centsBetween(res.frequency, trueF));
+            }
+          }
+          const meanErr = errs.reduce((a, b) => a + b, 0) / errs.length;
+          const maxErr = Math.max(...errs.map((e) => Math.abs(e)));
+          assert(Math.abs(meanErr) < 0.25 && maxErr < 0.65, `위상 추적 오차 초과 (${str.id}: mean=${meanErr.toFixed(3)}c, max=${maxErr.toFixed(3)}c)`);
+          logs.push(`PASS Analog Phase-Lock Precision (${str.id}, noisy+60Hz): meanErr=${meanErr.toFixed(3)}c, maxErr=${maxErr.toFixed(3)}c`);
+        }
 
         window.__TEST_RESULT__ = { ok: true, logs };
         document.getElementById('testOutput').textContent = 'ALL_PASS\n' + logs.join('\n');

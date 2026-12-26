@@ -114,7 +114,7 @@ export class TunerAudioEngine {
     if (ctx.audioWorklet && typeof AudioWorkletNode !== 'undefined') {
       try {
         if (!this.workletLoaded) {
-          await ctx.audioWorklet.addModule('./js/pitch-worklet.js?v=20261226_8');
+          await ctx.audioWorklet.addModule('./js/pitch-worklet.js?v=20261226_9');
           this.workletLoaded = true;
         }
         this.workletNode = new AudioWorkletNode(ctx, 'guitar-pitch-processor', {
@@ -189,6 +189,12 @@ export class TunerAudioEngine {
     this.updateModePreamp(mode);
     if (this.workletNode) {
       this.workletNode.port.postMessage({ type: 'setMode', mode });
+    }
+  }
+
+  setTargetString(stringNumber = 0) {
+    if (this.workletNode) {
+      this.workletNode.port.postMessage({ type: 'setTargetString', stringNumber });
     }
   }
 

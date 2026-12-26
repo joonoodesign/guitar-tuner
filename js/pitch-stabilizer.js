@@ -13,7 +13,7 @@ import {
   frequencyToChromatic,
   findNearestGuitarString,
   getCoachingText,
-} from './pitch-detector.js?v=20261226_8';
+} from './pitch-detector.js?v=20261226_9';
 
 class OneEuroFilter {
   constructor(minCutoff = 1.4, beta = 0.08, dCutoff = 1.0) {
@@ -62,7 +62,9 @@ class OneEuroFilter {
 
 export class PitchStabilizer {
   constructor() {
-    this.centsFilter = new OneEuroFilter(1.4, 0.08, 1.0);
+    // 10.6ms 고속 갱신에서 실물 기타 미세떨림(±2c)을 페그 회전으로 오인하지 않도록
+    // dCutoff=0.6Hz, beta=0.012, minCutoff=0.95Hz로 튜닝 + 3점 가중 중앙값 전처리로 떨림 원천 억제
+    this.centsFilter = new OneEuroFilter(0.95, 0.012, 0.6);
     this.reset();
   }
 
@@ -75,6 +77,7 @@ export class PitchStabilizer {
     this.isInTuneState = false;
     this.lastSmoothedCents = null;
     this.pendingJumpCents = null;
+    this.recentCents = [];
     this.centsFilter.reset();
   }
 
@@ -84,6 +87,7 @@ export class PitchStabilizer {
     this.isInTuneState = false;
     this.lastSmoothedCents = null;
     this.pendingJumpCents = null;
+    this.recentCents = [];
     this.centsFilter.reset();
   }
 
@@ -184,13 +188,12 @@ export class PitchStabilizer {
 
     const rawCents = centsBetween(raw.frequency, targetString.freq);
 
-    // 1프레임 피크 어택 스파이크 검증기:
-    // - 단일 프레임 ±28c 초과 점프는 1프레임만 보류해 피크 스파이크 차단
-    // - 바로 다음 프레임(10.6ms 후)에도 같은 큰 이동이 유지되면 즉시 필터 리셋 후 점프 (절대 기어가지 않음)
+    // 1프레임 피크 어택 스파이크 검증기
     let inputCents = rawCents;
     if (!isFreshPluck && this.lastSmoothedCents !== null && Math.abs(rawCents - this.lastSmoothedCents) > 28) {
       if (this.pendingJumpCents !== null && Math.abs(rawCents - this.pendingJumpCents) < 20) {
         this.centsFilter.reset();
+        this.recentCents = [];
         this.pendingJumpCents = null;
         inputCents = rawCents;
       } else {
@@ -201,7 +204,23 @@ export class PitchStabilizer {
       this.pendingJumpCents = null;
     }
 
-    const smoothedCents = this.centsFilter.filter(inputCents, now);
+    // 3점 중앙값(10.6ms 기준 단 10ms)으로 실물 마이크 단발 지터를 걸러 One-Euro 속도 오인 차단
+    this.recentCents.push(inputCents);
+    if (this.recentCents.length > 3) this.recentCents.shift();
+    let medianCents = inputCents;
+    if (this.recentCents.length === 3) {
+      const a = this.recentCents[0];
+      const b = this.recentCents[1];
+      const c = this.recentCents[2];
+      // 단방향 페그 회전(a<b<c 또는 a>b>c)이면 지연 없이 최신값 c 직통, 진동일 때만 중앙값 적용
+      if ((a < b && b < c) || (a > b && b > c)) {
+        medianCents = c;
+      } else {
+        medianCents = Math.max(Math.min(a, b), Math.min(Math.max(a, b), c));
+      }
+    }
+
+    const smoothedCents = this.centsFilter.filter(medianCents, now);
     this.lastSmoothedCents = smoothedCents;
 
     return this.buildOutput({

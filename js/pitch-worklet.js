@@ -1,11 +1,35 @@
 /**
- * 전용 AudioWorklet 실시간 피치 검출 프로세서 (v8)
- * - 메인 스레드(UI 60fps)와 완전 분리된 오디오 스레드에서 실행
- * - 2048샘플 슬라이딩 링버퍼(42.6ms @48kHz)를 매 512샘플(10.67ms)마다 겹쳐서 갱신
- * - 페그를 돌리는 순간 지연 없이 실시간 피치 스트림 전송
+ * 전용 AudioWorklet 실시간 아날로그 위상 비교 + MPM 하이브리드 프로세서 (v9)
+ * - 1단계: MPM으로 음 감지 및 가장 가까운 기준 주파수(기타 6현 또는 크로매틱 반음) 파악
+ * - 2단계: 타겟 ±85c 이내 진입 시 AnalogPhaseTracker(1·2·3배음 복소 위상 비교기)로 ±0.1c 정밀 추적
+ * - 2048샘플 슬라이딩 링버퍼를 매 512샘플(10.67ms)마다 갱신
  */
 
-import { detectPitchMPM } from './mpm-core.js?v=20261226_8';
+import { detectPitchMPM } from './mpm-core.js?v=20261226_9';
+import { AnalogPhaseTracker } from './phase-tracker.js?v=20261226_9';
+
+const GUITAR_FREQS = [82.4069, 110.0, 146.8324, 195.9977, 246.9417, 329.6276];
+const A4_FREQ = 440.0;
+
+function nearestReferenceFreq(freq, mode, lockedStringNumber) {
+  if (mode === 'chromatic') {
+    const midi = Math.round(69 + 12 * Math.log2(freq / A4_FREQ));
+    return A4_FREQ * Math.pow(2, (midi - 69) / 12);
+  }
+  if (lockedStringNumber >= 1 && lockedStringNumber <= 6) {
+    return GUITAR_FREQS[6 - lockedStringNumber];
+  }
+  let best = GUITAR_FREQS[0];
+  let minDiff = Infinity;
+  for (let i = 0; i < GUITAR_FREQS.length; i++) {
+    const diff = Math.abs(Math.log2(freq / GUITAR_FREQS[i]));
+    if (diff < minDiff) {
+      minDiff = diff;
+      best = GUITAR_FREQS[i];
+    }
+  }
+  return best;
+}
 
 class GuitarPitchWorkletProcessor extends AudioWorkletProcessor {
   constructor(options) {
@@ -19,11 +43,18 @@ class GuitarPitchWorkletProcessor extends AudioWorkletProcessor {
     this.samplesSinceHop = 0;
     this.filled = 0;
     this.mode = opts.mode || 'acoustic';
+    this.lockedStringNumber = 0; // 0 = auto
+    this.phaseTracker = new AnalogPhaseTracker(this.windowSize, this.hopSize);
 
     this.port.onmessage = (event) => {
       const data = event.data;
-      if (data && data.type === 'setMode' && data.mode) {
+      if (!data) return;
+      if (data.type === 'setMode' && data.mode) {
         this.mode = data.mode;
+        this.phaseTracker.reset(0);
+      } else if (data.type === 'setTargetString') {
+        this.lockedStringNumber = data.stringNumber || 0;
+        this.phaseTracker.reset(0);
       }
     };
   }
@@ -49,7 +80,6 @@ class GuitarPitchWorkletProcessor extends AudioWorkletProcessor {
     if (this.filled >= win && this.samplesSinceHop >= this.hopSize) {
       this.samplesSinceHop -= this.hopSize;
 
-      // 링버퍼 -> 연속 배열 복사 (oldest -> newest)
       const tailLen = win - this.writeIndex;
       this.linear.set(this.ring.subarray(this.writeIndex), 0);
       if (this.writeIndex > 0) {
@@ -63,17 +93,33 @@ class GuitarPitchWorkletProcessor extends AudioWorkletProcessor {
         minFreq,
         maxFreq,
         rmsGate,
-        minClarity: 0.84,
+        minClarity: 0.85,
         lowVolumeRms: 0.0025,
-        lowVolumeMinClarity: 0.90,
+        lowVolumeMinClarity: 0.91,
         peakThresholdRatio: 0.93,
       });
 
+      if (!res.detected) {
+        this.phaseTracker.reset(0);
+        this.port.postMessage({
+          detected: false,
+          frequency: 0,
+          confidence: res.clarity,
+          rms: res.rms,
+          phaseLocked: false,
+        });
+        return true;
+      }
+
+      const refFreq = nearestReferenceFreq(res.frequency, this.mode, this.lockedStringNumber);
+      const tracked = this.phaseTracker.track(this.linear, sampleRate, refFreq, res.frequency);
+
       this.port.postMessage({
-        detected: res.detected,
-        frequency: res.frequency,
+        detected: true,
+        frequency: tracked.locked ? tracked.frequency : res.frequency,
         confidence: res.clarity,
         rms: res.rms,
+        phaseLocked: tracked.locked,
       });
     }
 

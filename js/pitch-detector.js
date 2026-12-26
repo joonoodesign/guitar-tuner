@@ -5,7 +5,7 @@
  * - 기존 회귀 테스트 호환(ensurePitchEngine, detectPitchYIN, analyzeGuitarPitch) 유지
  */
 
-import { detectPitchMPM } from './mpm-core.js?v=20261226_8';
+import { detectPitchMPM } from './mpm-core.js?v=20261226_9';
 
 export const A4_FREQ = 440.0;
 
