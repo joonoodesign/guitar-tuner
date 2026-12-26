@@ -11,6 +11,8 @@ export class TunerAudioEngine {
     this.mediaStream = null;
     this.sourceNode = null;
     this.highpassNode = null;
+    this.lowpassNode = null;
+    this.lowpassNode2 = null;
     this.preampNode = null;
     this.analyserNode = null;
     this.timeBuffer = null;
@@ -19,11 +21,6 @@ export class TunerAudioEngine {
     this.soundEnabled = true;
     this.activeRefNodes = null;
     this.waveCache = null;
-    this.chimeActiveUntil = 0;
-  }
-
-  isChimeActive() {
-    return performance.now() < this.chimeActiveUntil;
   }
 
   ensureContext() {
@@ -62,14 +59,19 @@ export class TunerAudioEngine {
 
     this.sourceNode = ctx.createMediaStreamSource(this.mediaStream);
 
-    // 40Hz 미만 초저역 진동과 900Hz 이상 고주파(자체 완료 차임벨 1318~1760Hz 스피커 역유입) 차단
+    // 40Hz 미만 초저역 진동 제거 + 1500Hz 2단 로우패스(1번줄 E4의 1~4배음 330~1320Hz 온전 보존, 2kHz+ 차임벨 차단)
     this.highpassNode = ctx.createBiquadFilter();
     this.highpassNode.type = 'highpass';
     this.highpassNode.frequency.value = 40;
 
+    const lpFreq = this.mode === 'chromatic' ? 1850 : 1500;
     this.lowpassNode = ctx.createBiquadFilter();
     this.lowpassNode.type = 'lowpass';
-    this.lowpassNode.frequency.value = this.mode === 'chromatic' ? 1150 : 880;
+    this.lowpassNode.frequency.value = lpFreq;
+
+    this.lowpassNode2 = ctx.createBiquadFilter();
+    this.lowpassNode2.type = 'lowpass';
+    this.lowpassNode2.frequency.value = lpFreq;
 
     this.preampNode = ctx.createGain();
     this.updateModePreamp(this.mode);
@@ -80,7 +82,8 @@ export class TunerAudioEngine {
 
     this.sourceNode.connect(this.highpassNode);
     this.highpassNode.connect(this.lowpassNode);
-    this.lowpassNode.connect(this.preampNode);
+    this.lowpassNode.connect(this.lowpassNode2);
+    this.lowpassNode2.connect(this.preampNode);
     this.preampNode.connect(this.analyserNode);
 
     this.timeBuffer = new Float32Array(this.analyserNode.fftSize);
@@ -111,10 +114,15 @@ export class TunerAudioEngine {
 
   updateModePreamp(mode) {
     if (!this.preampNode || !this.audioCtx) return;
-    const targetGain = mode === 'electric' ? 4.5 : 1.25;
+    // 스마트폰 Raw 마이크(autoGainControl:false) 저출력 보상을 위해 통기타 3.5배, 일렉 생소리 7.5배 증폭
+    const targetGain = mode === 'electric' ? 7.5 : 3.5;
     this.preampNode.gain.setTargetAtTime(targetGain, this.audioCtx.currentTime, 0.03);
+    const lpFreq = mode === 'chromatic' ? 1850 : 1500;
     if (this.lowpassNode) {
-      this.lowpassNode.frequency.setTargetAtTime(mode === 'chromatic' ? 1150 : 880, this.audioCtx.currentTime, 0.03);
+      this.lowpassNode.frequency.setTargetAtTime(lpFreq, this.audioCtx.currentTime, 0.03);
+    }
+    if (this.lowpassNode2) {
+      this.lowpassNode2.frequency.setTargetAtTime(lpFreq, this.audioCtx.currentTime, 0.03);
     }
   }
 
@@ -171,7 +179,6 @@ export class TunerAudioEngine {
    */
   playStringReference(freq, durationSec = 2.6) {
     if (!this.soundEnabled) return;
-    this.chimeActiveUntil = 0;
     const ctx = this.ensureContext();
     this.stopReferenceTone();
 
@@ -230,11 +237,10 @@ export class TunerAudioEngine {
    */
   playInTuneChime() {
     if (!this.soundEnabled) return;
-    this.chimeActiveUntil = performance.now() + 560;
     const ctx = this.ensureContext();
     const now = ctx.currentTime;
 
-    const notes = [1318.51, 1760.0]; // E6 -> A6 고음 크리스탈 벨 (마이크 로우패스 대역 밖이라 자기 간섭 0%)
+    const notes = [2093.0, 2637.02]; // C7 -> E7 초고역 벨 (1500Hz 2단 로우패스 밖 + 무중단 실시간 추적 유지)
     notes.forEach((freq, i) => {
       const osc = ctx.createOscillator();
       const gain = ctx.createGain();
@@ -242,8 +248,8 @@ export class TunerAudioEngine {
       osc.frequency.setValueAtTime(freq, now + i * 0.045);
 
       gain.gain.setValueAtTime(0.0001, now + i * 0.045);
-      gain.gain.exponentialRampToValueAtTime(i === 0 ? 0.22 : 0.16, now + i * 0.045 + 0.015);
-      gain.gain.exponentialRampToValueAtTime(0.0001, now + i * 0.045 + 0.52);
+      gain.gain.exponentialRampToValueAtTime(i === 0 ? 0.11 : 0.08, now + i * 0.045 + 0.015);
+      gain.gain.exponentialRampToValueAtTime(0.0001, now + i * 0.045 + 0.45);
 
       osc.connect(gain);
       gain.connect(ctx.destination);

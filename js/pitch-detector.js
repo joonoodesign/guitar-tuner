@@ -25,6 +25,7 @@ export const IN_TUNE_CENTS = 3.5;
 let aubioModule = null;
 let aubioInitPromise = null;
 const detectorCache = new Map();
+let normBufferCache = null;
 
 /**
  * 앱 시작 시 aubio WebAssembly 엔진을 미리 초기화
@@ -79,8 +80,8 @@ export function detectPitchAubio(buffer, sampleRate, options = {}) {
   const {
     minFreq = 58.0,
     maxFreq = 1100.0,
-    rmsGate = 0.0020,
-    minConfidence = 0.65,
+    rmsGate = 0.00020,
+    minConfidence = 0.60,
   } = options;
 
   const rms = calculateRMS(buffer);
@@ -94,36 +95,58 @@ export function detectPitchAubio(buffer, sampleRate, options = {}) {
     return { detected: false, frequency: 0, confidence: 0, rms };
   }
 
-  // 1) yinfft: 청각 스펙트럼 가중치 기반 기본음 검출 (백색소음/실내소음 시 정확히 0 반환)
-  const fCoarse = detectors.yinfft.do(buffer);
+  // 감쇠 후반부(0.4~2.5초 페그 조절 구간) 및 1번줄(높은 E) 저음량 신호도 일정한 레벨(RMS 0.08)로 정규화하여 aubio에 전달
+  if (!normBufferCache || normBufferCache.length !== buffer.length) {
+    normBufferCache = new Float32Array(buffer.length);
+  }
+  const scale = Math.min(400, 0.08 / rms);
+  for (let i = 0; i < buffer.length; i++) {
+    normBufferCache[i] = buffer[i] * scale;
+  }
+
+  // 1) yinfft: 청각 스펙트럼 가중치 기반 기본음 검출 (비주기 실내소음/백색소음은 정규화 후에도 정확히 0 반환)
+  const fCoarse = detectors.yinfft.do(normBufferCache);
   if (fCoarse <= 0) {
     return { detected: false, frequency: 0, confidence: 0, rms };
   }
 
-  // 2) yinfast: 0.000센트 단위 정밀 서브샘플 주기 검출
-  const fFine = detectors.yinfast.do(buffer);
+  // 2) yinfast: 0.000센트 단위 정밀 서브샘플 주기 및 주기 명확도(Confidence) 실측
+  const fFine = detectors.yinfast.do(normBufferCache);
   const fineConf = detectors.yinfast.getConfidence();
 
-  let freq = fCoarse;
-  let confidence = Math.max(fineConf, 0.82);
+  // 아주 작은 소리(rms < 0.0012)일 때는 주기 명확도(>=0.70)를 요구하여 증폭된 배경 히스 노이즈 완전 차단
+  const requiredConf = rms < 0.0012 ? Math.max(minConfidence, 0.70) : minConfidence;
+  if (fineConf < requiredConf && rms < 0.0030) {
+    return { detected: false, frequency: 0, confidence: fineConf, rms };
+  }
 
-  if (fFine > 0 && fineConf >= 0.62) {
+  let freq = fCoarse;
+  let confidence = Math.max(fineConf, 0.80);
+
+  if (fFine > 0 && fineConf >= 0.58) {
     if (Math.abs(centsBetween(fFine, fCoarse)) <= 65) {
       // 두 엔진이 동일 기본음을 가리킬 때 yinfast의 0.000c 서브샘플 주파수 채택
       freq = fFine;
       confidence = Math.max(fineConf, 0.82);
-    } else if (Math.abs(centsBetween(fFine * 0.5, fCoarse)) <= 65 && (fineConf >= 0.95 || (fCoarse < 130 && fineConf >= 0.80))) {
-      // 기본파 소멸 후 2배음이 남았을 때 정밀 반주기 환산 (저음현 E2/A2 yinfft 창 테이퍼 편차 +4.5c 동시 제거)
+    } else if (
+      Math.abs(centsBetween(fFine * 0.5, fCoarse)) <= 65 &&
+      (fineConf >= 0.94 || (fCoarse < 130 && fineConf >= 0.78))
+    ) {
+      // 기본파 감쇠 후 2배음이 우세할 때 yinfft가 확정한 기본음 옥타브로 정밀 반주기 환산
       freq = fFine * 0.5;
       confidence = Math.max(fineConf, 0.85);
-    } else if (Math.abs(centsBetween(fFine, fCoarse * 0.5)) <= 65 && fineConf >= 0.75) {
-      // 감쇠 후반부 기본파가 미약해졌을 때 고신뢰 yinfast 기본 주기 채택
+    } else if (
+      fCoarse < 240 &&
+      Math.abs(centsBetween(fFine, fCoarse * 0.5)) <= 55 &&
+      fineConf >= 0.88
+    ) {
+      // 저음현(E2/A2) 극후반 감쇠에서만 고신뢰(>=0.88) yinfast 기본음 허용 (1번줄 E4 330Hz -> D3 165Hz 오판 원천 차단!)
       freq = fFine;
       confidence = fineConf;
     }
   }
 
-  if (freq < minFreq || freq > maxFreq || confidence < minConfidence) {
+  if (freq < minFreq || freq > maxFreq) {
     return { detected: false, frequency: 0, confidence, rms };
   }
 
@@ -172,11 +195,11 @@ export function analyzeGuitarPitch(buffer, sampleRate, config = {}) {
     inTuneCents = IN_TUNE_CENTS,
   } = config;
 
-  const rmsGate = mode === 'electric' ? 0.0009 : 0.0020;
+  const rmsGate = mode === 'electric' ? 0.00012 : 0.00020;
   const pitch = detectPitchAubio(buffer, sampleRate, {
     rmsGate,
     minFreq: 58,
-    maxFreq: mode === 'chromatic' ? 1100 : 700,
+    maxFreq: mode === 'chromatic' ? 1100 : 750,
   });
 
   if (!pitch.detected) {

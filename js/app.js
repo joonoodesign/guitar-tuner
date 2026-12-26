@@ -4,11 +4,11 @@
  * - 테이블 거치 화면 꺼짐 방지(Screen Wake Lock API) 및 PWA 서비스 워커 등록
  */
 
-import { GUITAR_STRINGS, analyzeGuitarPitch, ensurePitchEngine, A4_FREQ } from './pitch-detector.js';
-import { PitchStabilizer } from './pitch-stabilizer.js';
-import { TunerAudioEngine } from './audio-engine.js';
-import { TunerPitchCanvas } from './tuner-canvas.js';
-import { renderHeadstockSVG, renderChromaticWheelHTML } from './headstock-svg.js';
+import { GUITAR_STRINGS, analyzeGuitarPitch, ensurePitchEngine, A4_FREQ } from './pitch-detector.js?v=20261226_7';
+import { PitchStabilizer } from './pitch-stabilizer.js?v=20261226_7';
+import { TunerAudioEngine } from './audio-engine.js?v=20261226_7';
+import { TunerPitchCanvas } from './tuner-canvas.js?v=20261226_7';
+import { renderHeadstockSVG, renderChromaticWheelHTML } from './headstock-svg.js?v=20261226_7';
 
 const state = {
   mode: 'acoustic',      // 'acoustic' | 'electric' | 'chromatic'
@@ -88,8 +88,8 @@ function renderCurrentStage() {
     el.autoSwitchWrap.classList.remove('is-hidden');
     el.tuningSubLabel.textContent =
       state.mode === 'electric'
-        ? '일렉 6현 표준 · 언플러그드 고감도'
-        : '기타 6현 표준 · EADGBE';
+        ? '일렉 6현 표준 · 언플러그드 고감도 · v7'
+        : '기타 6현 표준 · EADGBE · v7';
     el.headstockArt.innerHTML = renderHeadstockSVG(state.mode);
     updateStringSelectionUI();
   }
@@ -284,7 +284,7 @@ function checkInitialTutorial() {
 }
 
 function runDspTick() {
-  if (!audio.isListening || audio.isChimeActive()) return;
+  if (!audio.isListening) return;
   const now = performance.now();
   const frame = audio.readTimeDomainBuffer();
   if (!frame) return;
@@ -395,7 +395,7 @@ function handlePitchReading(reading, now) {
 function registerServiceWorker() {
   if ('serviceWorker' in navigator && location.protocol.startsWith('http')) {
     navigator.serviceWorker
-      .register('./sw.js?v=6')
+      .register('./sw.js?v=7')
       .then((reg) => reg.update().catch(() => {}))
       .catch(() => {});
   }

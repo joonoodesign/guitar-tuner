@@ -13,9 +13,9 @@
       detectPitchYIN,
       analyzeGuitarPitch,
       centsBetween,
-    } from '../js/pitch-detector.js';
-    import { PitchStabilizer } from '../js/pitch-stabilizer.js';
-    import { TunerAudioEngine } from '../js/audio-engine.js';
+    } from '../js/pitch-detector.js?v=20261226_7';
+    import { PitchStabilizer } from '../js/pitch-stabilizer.js?v=20261226_7';
+    import { TunerAudioEngine } from '../js/audio-engine.js?v=20261226_7';
 
     const logs = [];
     function assert(cond, msg) {
@@ -145,9 +145,9 @@
           assert(out.stringInfo.number === 3, '울림 도중 2프레임 일시 간섭으로는 줄 번호가 바뀌면 안 됩니다.');
         }
         let switchedOut = null;
-        for (let i = 0; i < 3; i++) {
+        for (let i = 0; i < 4; i++) {
           const freshA2 = analyzeGuitarPitch(generateGuitarWave(a2.freq), 48000, { mode: 'acoustic', autoString: true });
-          switchedOut = stab.process(freshA2, 2100 + i * 33, { mode: 'acoustic', autoString: true });
+          switchedOut = stab.process(freshA2, 2200 + i * 33, { mode: 'acoustic', autoString: true });
         }
         assert(switchedOut.detected && switchedOut.stringInfo.number === 5, '새 줄 타현 시 5번줄(A2)로 즉시 전환되어야 합니다.');
         logs.push('PASS Auto-String Mid-Ring Lock & Instant Fresh-Pluck Switch');
@@ -218,6 +218,42 @@
         }
         assert(tracked[tracked.length - 1].inTune === false && tracked[tracked.length - 1].out > 5.0, '+8c로 더 감았을 때 OK에 붙어있지 않고 즉시 해제되어야 함');
         logs.push('PASS Real-Time Continuous Peg Sweep Linearity');
+
+        // 9. ★ [영구 회귀 테스트] 1번줄(높은 E, 329.63Hz) 책상 거치 저음량(RMS ~0.0005) 및 고배음 환경 인식·D3 서브옥타브 오판 차단
+        const e4Str = GUITAR_STRINGS.find((s) => s.number === 1);
+        for (const amp of [0.0012, 0.0025, 0.008]) {
+          const quietE4 = generateGuitarWave(e4Str.freq, 48000, 4096, {
+            amp,
+            harmonics: [0.35, 0.90, 0.85, 0.55],
+            noiseLevel: 0.00008,
+          });
+          const rawE4 = analyzeGuitarPitch(quietE4, 48000, { mode: 'acoustic', autoString: true });
+          assert(rawE4.detected, `저음량(amp=${amp}) 1번줄 E4 미감지`);
+          assert(rawE4.stringInfo.id === 'E4', `1번줄 E4가 ${rawE4.stringInfo.id}로 오판됨`);
+          assert(Math.abs(rawE4.cents) < 1.0, `1번줄 E4 센트 오차 초과: ${rawE4.cents.toFixed(2)}c`);
+        }
+        logs.push('PASS High E (1st String E4) Ultra-Low-Volume & Sub-Octave Immunity');
+
+        // 10. ★ [영구 회귀 테스트] 타현 후 2.2초 자연 감쇠(RMS 0.015 -> 0.0004) 도중 페그 조절(-30c -> 0c -> +10c) 무중단 추적
+        for (const str of [GUITAR_STRINGS[0], GUITAR_STRINGS[3], GUITAR_STRINGS[5]]) {
+          const turnStab = new PitchStabilizer();
+          let reachedInTune = false;
+          let reachedSharp = false;
+          for (let step = 0; step <= 24; step++) {
+            const c = -30 + (40 * step) / 24; // -30c -> +10c
+            const decayAmp = 0.025 * Math.exp(-step * 0.16); // 끝에 amp≈0.00054 (RMS≈0.00038)
+            const f = str.freq * Math.pow(2, c / 1200);
+            const wave = generateGuitarWave(f, 48000, 4096, { amp: decayAmp, noiseLevel: 0.00005 });
+            const raw = analyzeGuitarPitch(wave, 48000, { mode: 'acoustic', autoString: true });
+            const out = turnStab.process(raw, 12000 + step * 75, { mode: 'acoustic', autoString: true });
+            assert(out.detected, `${str.id} 페그 조절 중 step=${step}(amp=${decayAmp.toFixed(5)})에서 신호 끊김(DEAD)`);
+            assert(out.stringInfo.id === str.id, `${str.id} 페그 조절 중 줄 튐: ${out.stringInfo.id}`);
+            if (out.inTune) reachedInTune = true;
+            if (out.cents > 6.0) reachedSharp = true;
+          }
+          assert(reachedInTune && reachedSharp, `${str.id} 감쇠 중 페그 조절로 정음 통과 및 +음조 도달 실패`);
+        }
+        logs.push('PASS 2.2s Decaying-String Continuous Peg Tuning (-30c -> 0c -> +10c Without Dropouts)');
 
         window.__TEST_RESULT__ = { ok: true, logs };
         document.getElementById('testOutput').textContent = 'ALL_PASS\n' + logs.join('\n');

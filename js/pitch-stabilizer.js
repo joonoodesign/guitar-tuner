@@ -11,7 +11,7 @@ import {
   centsBetween,
   findNearestGuitarString,
   getCoachingText,
-} from './pitch-detector.js';
+} from './pitch-detector.js?v=20261226_7';
 
 export const ENTER_IN_TUNE_CENTS = 3.5;
 export const EXIT_IN_TUNE_CENTS = 5.0;
@@ -27,7 +27,7 @@ export class PitchStabilizer {
     this.recentFreqs = [];
     this.smoothedFreq = 0;
     this.prevRms = 0;
-    this.strayStringFrames = 0;
+    this.pendingSwitchFreqs = [];
     this.inTuneState = false;
     this.lastValidTime = 0;
   }
@@ -43,7 +43,7 @@ export class PitchStabilizer {
     this.recentFreqs = [];
     this.smoothedFreq = 0;
     this.prevRms = 0;
-    this.strayStringFrames = 0;
+    this.pendingSwitchFreqs = [];
     this.inTuneState = false;
   }
 
@@ -73,34 +73,35 @@ export class PitchStabilizer {
 
     let freq = rawReading.frequency;
 
-    // 이미 울리고 있는 같은 줄의 감쇠 후반부에 정확히 2배음(옥타브 위)만 남았을 때만 기본파로 유지
+    // 이미 울리고 있는 같은 줄의 감쇠 후반부에 2배음(옥타브 위)이나 1/2 서브옥타브가 튄 경우 현재 추적 현 기준으로 연속 유지
     if (!isFreshPluck && this.smoothedFreq > 0) {
-      if (Math.abs(centsBetween(freq * 0.5, this.smoothedFreq)) <= 38) {
+      if (Math.abs(centsBetween(freq * 0.5, this.smoothedFreq)) <= 45) {
         freq = freq * 0.5;
+      } else if (this.smoothedFreq > 220 && Math.abs(centsBetween(freq * 2.0, this.smoothedFreq)) <= 45) {
+        freq = freq * 2.0;
       }
     }
 
-    // 다른 줄을 새로 튕겼거나 울림 중 1~2프레임 타 현 배음 간섭이 스친 경우 구분
-    if (this.smoothedFreq > 0 && Math.abs(centsBetween(freq, this.smoothedFreq)) > 130) {
-      if (isFreshPluck) {
-        // 새로 튕긴 줄은 지체 없이 즉시 전환
-        this.recentFreqs = [freq];
-        this.smoothedFreq = freq;
-        this.strayStringFrames = 0;
-        this.inTuneState = false;
+    // 다른 줄 전환 vs 페그 조작 중 1~2프레임 잡음 튀는 현상 분리
+    if (this.smoothedFreq > 0 && Math.abs(centsBetween(freq, this.smoothedFreq)) > 140) {
+      const prevCand = this.pendingSwitchFreqs[this.pendingSwitchFreqs.length - 1];
+      if (!prevCand || Math.abs(centsBetween(freq, prevCand)) <= 45) {
+        this.pendingSwitchFreqs.push(freq);
       } else {
-        // 울림 감쇠 중 음량 상승 없이 1~2프레임 튀는 간섭은 무시하고 3프레임 연속일 때만 전환
-        this.strayStringFrames += 1;
-        if (this.strayStringFrames < 3) {
-          return this.buildCurrentOutput(rawReading, mode, autoString, lockedStringNumber);
-        }
-        this.recentFreqs = [freq];
-        this.smoothedFreq = freq;
-        this.strayStringFrames = 0;
-        this.inTuneState = false;
+        this.pendingSwitchFreqs = [freq];
       }
+      // 새로 강하게 튕긴 줄은 2프레임(70ms), 울림 중 전환은 3프레임(105ms) 일관성 확인 후 전환하여 페그 마찰음 튐 완전 차단
+      const needed = isFreshPluck ? 2 : 3;
+      if (this.pendingSwitchFreqs.length < needed) {
+        return this.buildCurrentOutput(rawReading, mode, autoString, lockedStringNumber);
+      }
+      const switchedFreq = this.pendingSwitchFreqs[this.pendingSwitchFreqs.length - 1];
+      this.recentFreqs = [...this.pendingSwitchFreqs];
+      this.smoothedFreq = switchedFreq;
+      this.pendingSwitchFreqs = [];
+      this.inTuneState = false;
     } else {
-      this.strayStringFrames = 0;
+      this.pendingSwitchFreqs = [];
       this.recentFreqs.push(freq);
       if (this.recentFreqs.length > 3) {
         this.recentFreqs.shift();

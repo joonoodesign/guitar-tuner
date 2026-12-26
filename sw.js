@@ -1,4 +1,4 @@
-const CACHE_NAME = 'guitar-tuner-pwa-v6';
+const CACHE_NAME = 'guitar-tuner-pwa-v7';
 const ASSETS = [
   './',
   './index.html',
@@ -30,11 +30,11 @@ self.addEventListener('activate', (event) => {
   );
 });
 
-// 네트워크 우선 + 오프라인 캐시 폴백 (온라인 접속 시 항상 최신 버전 즉시 반영)
+// 네트워크 우선(HTTP 디스크 캐시 우회) + 오프라인 캐시 폴백
 self.addEventListener('fetch', (event) => {
   if (event.request.method !== 'GET') return;
   event.respondWith(
-    fetch(event.request)
+    fetch(event.request, { cache: 'no-cache' })
       .then((networkRes) => {
         if (networkRes && networkRes.status === 200) {
           const copy = networkRes.clone();
@@ -42,6 +42,8 @@ self.addEventListener('fetch', (event) => {
         }
         return networkRes;
       })
-      .catch(() => caches.match(event.request))
+      .catch(() =>
+        caches.match(event.request).then((exact) => exact || caches.match(event.request, { ignoreSearch: true }))
+      )
   );
 });
