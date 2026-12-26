@@ -339,14 +339,14 @@ function handlePitchReading(reading, now) {
     el.freqDisplay.textContent = `${str.number}번줄 · ${reading.frequency.toFixed(1)} Hz`;
   }
 
-  // 연속 9프레임(약 0.3초) 이상 정음 범위 유지 시 '띵!' 완료 판정
+  // 연속 10프레임(약 0.35초) 정음(±1.8c) 안에 멈춰 안정될 때만 체크마크(✓) 확정, 벗어나면 즉시 해제!
   if (reading.inTune) {
-    state.inTuneStreakFrames = Math.min(20, state.inTuneStreakFrames + 1);
+    state.inTuneStreakFrames = Math.min(14, state.inTuneStreakFrames + 1);
   } else {
-    state.inTuneStreakFrames = Math.max(0, state.inTuneStreakFrames - 2);
+    state.inTuneStreakFrames = 0; // 정음 범위를 벗어나는 즉시 실시간 숫자로 복귀 (OK 고착 방지!)
   }
 
-  const isLockedNow = state.inTuneStreakFrames >= 8;
+  const isLockedNow = reading.inTune && state.inTuneStreakFrames >= 10;
 
   if (isLockedNow && (!state.lockedForCurrentPluck || currentKey !== state.lastLockedKey || now - state.lastLockedAt > 2400)) {
     state.lockedForCurrentPluck = true;
@@ -379,7 +379,7 @@ function handlePitchReading(reading, now) {
 function registerServiceWorker() {
   if ('serviceWorker' in navigator && location.protocol.startsWith('http')) {
     navigator.serviceWorker
-      .register('./sw.js?v=3')
+      .register('./sw.js?v=4')
       .then((reg) => reg.update().catch(() => {}))
       .catch(() => {});
   }

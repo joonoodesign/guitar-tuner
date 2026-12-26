@@ -56,8 +56,7 @@ export class TunerPitchCanvas {
   pushReading(reading, lockedSuccess = false) {
     const now = performance.now();
     if (!reading || !reading.detected) {
-      // 1.1초 이상 신호가 없을 때만 대기 상태로 서서히 복귀 (타현 사이 흔들림 방지)
-      if (now - this.lastSignalTime > 1100) {
+      if (now - this.lastSignalTime > 1000) {
         this.active = false;
         this.lockedSuccess = false;
       }
@@ -66,11 +65,12 @@ export class TunerPitchCanvas {
 
     this.lastSignalTime = now;
     this.active = true;
-    // 정음(inTune) 구간에서는 중앙 수직선(0)에 자석처럼 착 붙도록 고정
-    this.targetNormX = (reading.inTune || lockedSuccess) ? 0 : this.centsToNormX(reading.cents);
+    // ★ 강제 0 고정(자석 순간이동) 금지: 정음 근처에서도 실제 센트 위치 그대로 부드럽게 실시간 이동!
+    this.targetNormX = this.centsToNormX(reading.cents);
     this.displayValue = reading.displayValue;
     this.inTune = reading.inTune;
-    this.lockedSuccess = lockedSuccess;
+    // 초록 체크(✓) 변환은 스쳐 지나갈 때가 아니라 연속 안정(lockedSuccess)이 확정되었을 때만 표시!
+    this.lockedSuccess = lockedSuccess && reading.inTune;
     this.coachingText = reading.coachingText;
   }
 
@@ -102,14 +102,18 @@ export class TunerPitchCanvas {
     ctx.fillText('♯', w - 22, h * 0.5);
     ctx.restore();
 
-    // 3) 중앙 수직 타겟 라인
-    const isGreen = this.active && (this.inTune || this.lockedSuccess);
+    // 3) 중앙 수직 타겟 라인 (초록 체크 확정 시에만 그린 발광)
+    const showCheck = this.active && this.lockedSuccess;
+    const nearZero = this.active && this.inTune;
     ctx.save();
-    if (isGreen) {
+    if (showCheck) {
       ctx.shadowColor = '#16e06f';
       ctx.shadowBlur = 14;
       ctx.strokeStyle = '#18e874';
       ctx.lineWidth = 2.4;
+    } else if (nearZero) {
+      ctx.strokeStyle = 'rgba(24, 232, 116, 0.65)';
+      ctx.lineWidth = 1.9;
     } else {
       ctx.strokeStyle = 'rgba(255, 255, 255, 0.28)';
       ctx.lineWidth = 1.5;
@@ -120,24 +124,16 @@ export class TunerPitchCanvas {
     ctx.stroke();
     ctx.restore();
 
-    // 4) 유압식 관성 스무딩 및 꼬리선 샘플 기록
+    // 4) 실시간 추적 스무딩 (페그 조작 시 지체 없이 0.34 비율로 즉각 반영)
     if (this.active) {
-      if (isGreen) {
-        // 정음(초록 체크) 도달 시 중앙 수직선에 빠르게 안착해 파동 링과 1:1 정중앙 일치
-        this.currentNormX += (0 - this.currentNormX) * 0.42;
-        if (Math.abs(this.currentNormX) < 0.015) this.currentNormX = 0;
-      } else {
-        const diffX = Math.abs(this.targetNormX - this.currentNormX);
-        const lerpRate = diffX > 0.35 ? 0.28 : diffX > 0.15 ? 0.15 : 0.095;
-        this.currentNormX += (this.targetNormX - this.currentNormX) * lerpRate;
-      }
+      this.currentNormX += (this.targetNormX - this.currentNormX) * 0.34;
       this.trail.unshift({
         x: centerX + this.currentNormX * maxOffsetX,
         time: now,
-        green: isGreen,
+        green: showCheck || nearZero,
       });
     } else {
-      this.currentNormX += (0 - this.currentNormX) * 0.08;
+      this.currentNormX += (0 - this.currentNormX) * 0.1;
     }
 
     // 1.35초 지난 꼬리선 포인트 정리
@@ -151,14 +147,14 @@ export class TunerPitchCanvas {
       this.drawPitchTrail(ctx, bubbleY, h - 16, now, trailDuration);
     }
 
-    // 6) 정음 완료 시 에메랄드 파동 링 (버블 실제 중심과 일치)
-    const bubbleX = isGreen ? centerX : centerX + this.currentNormX * maxOffsetX;
+    // 6) 실제 연속 위치 버블 & 정음 완료 파동 링
+    const bubbleX = centerX + this.currentNormX * maxOffsetX;
     if (this.rippleAlpha > 0.02) {
       ctx.save();
       ctx.strokeStyle = `rgba(24, 232, 116, ${this.rippleAlpha.toFixed(3)})`;
       ctx.lineWidth = 2.5;
       ctx.beginPath();
-      ctx.arc(centerX, bubbleY, this.rippleRadius, 0, Math.PI * 2);
+      ctx.arc(bubbleX, bubbleY, this.rippleRadius, 0, Math.PI * 2);
       ctx.stroke();
       ctx.restore();
       this.rippleRadius += 1.35;
@@ -166,7 +162,7 @@ export class TunerPitchCanvas {
     }
 
     // 7) 중앙/이동 원형 버블 & 옆 한글 코칭 텍스트
-    this.drawBubbleAndCoaching(ctx, bubbleX, bubbleY, centerX, isGreen, now);
+    this.drawBubbleAndCoaching(ctx, bubbleX, bubbleY, centerX, showCheck, nearZero, now);
   }
 
   drawGrid(ctx, w, h, centerX) {
@@ -220,12 +216,11 @@ export class TunerPitchCanvas {
     ctx.restore();
   }
 
-  drawBubbleAndCoaching(ctx, x, y, centerX, isGreen, now) {
+  drawBubbleAndCoaching(ctx, x, y, centerX, showCheck, nearZero, now) {
     const radius = 21;
     ctx.save();
 
     if (!this.active) {
-      // 대기 상태: 은은하게 숨 쉬는 중앙 화이트 원
       const pulse = 0.48 + 0.16 * Math.sin(now * 0.0032);
       ctx.strokeStyle = `rgba(255, 255, 255, ${pulse.toFixed(3)})`;
       ctx.lineWidth = 2.2;
@@ -238,16 +233,15 @@ export class TunerPitchCanvas {
 
     const absVal = Math.abs(this.displayValue);
     let mainColor = '#ff5a52'; // 많이 벗어남 (코랄 레드)
-    if (isGreen) {
-      mainColor = '#18e874'; // 정음 (에메랄드 그린)
-    } else if (absVal <= 5) {
+    if (showCheck || nearZero) {
+      mainColor = '#18e874'; // 정음 근접/확정 (에메랄드 그린)
+    } else if (absVal <= 8) {
       mainColor = '#ffb545'; // 근접 (앰버 골드)
     }
 
-    // 원형 버블 배경 & 발광 테두리
     ctx.shadowColor = mainColor;
-    ctx.shadowBlur = isGreen ? 18 : 10;
-    ctx.fillStyle = isGreen ? '#16d96b' : 'rgba(20, 22, 27, 0.92)';
+    ctx.shadowBlur = showCheck ? 18 : 10;
+    ctx.fillStyle = showCheck ? '#16d96b' : 'rgba(20, 22, 27, 0.92)';
     ctx.strokeStyle = mainColor;
     ctx.lineWidth = 2.4;
 
@@ -257,8 +251,8 @@ export class TunerPitchCanvas {
     ctx.stroke();
     ctx.shadowBlur = 0;
 
-    if (isGreen) {
-      // 정음 체크마크(✓)
+    if (showCheck) {
+      // 연속 안정이 확정되었을 때만 체크마크(✓) 표시
       ctx.strokeStyle = '#091f12';
       ctx.lineWidth = 3.2;
       ctx.lineCap = 'round';
@@ -269,16 +263,15 @@ export class TunerPitchCanvas {
       ctx.lineTo(x + 8, y - 5.5);
       ctx.stroke();
     } else {
-      // 숫자 표시 (-18, +24 등)
-      const label = this.displayValue > 0 ? `+${this.displayValue}` : `${this.displayValue === 0 ? (this.currentNormX < 0 ? '-1' : '+1') : this.displayValue}`;
+      // 스쳐 지나가거나 미세 조절 중일 때는 실시간 센트 숫자(-12, -3, -1, 0, +1, +4...) 그대로 표시!
+      const label = this.displayValue > 0 ? `+${this.displayValue}` : `${this.displayValue}`;
       ctx.fillStyle = '#ffffff';
       ctx.font = '700 13.5px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif';
       ctx.textAlign = 'center';
       ctx.textBaseline = 'middle';
       ctx.fillText(label, x, y + 0.5);
 
-      // 버블 옆 한글 코칭 문구 (화면 밖 잘림 방지 자동 좌/우 배치)
-      if (this.coachingText) {
+      if (this.coachingText && !nearZero) {
         const placeOnRight = x <= centerX;
         const textX = placeOnRight ? x + radius + 10 : x - radius - 10;
         ctx.font = '600 13px "Pretendard", -apple-system, BlinkMacSystemFont, "Malgun Gothic", sans-serif';
