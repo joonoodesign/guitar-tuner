@@ -6,12 +6,12 @@ import {
   GUITAR_STRINGS,
   analyzeGuitarPitch,
   formatPitchReading,
-} from '../js/pitch-detector.js?v=20261226_11';
-import { PitchStabilizer } from '../js/pitch-stabilizer.js?v=20261226_11';
-import { TunerAudioEngine } from '../js/audio-engine.js?v=20261226_11';
-import { AnalogPhaseTracker } from '../js/phase-tracker.js?v=20261226_11';
-import { SplNoiseAnalyzer } from '../js/spl-meter.js?v=20261226_11';
-import { detectPitchMPM } from '../js/mpm-core.js?v=20261226_11';
+} from '../js/pitch-detector.js?v=20261226_12';
+import { PitchStabilizer } from '../js/pitch-stabilizer.js?v=20261226_12';
+import { TunerAudioEngine } from '../js/audio-engine.js?v=20261226_12';
+import { AnalogPhaseTracker } from '../js/phase-tracker.js?v=20261226_12';
+import { SplNoiseAnalyzer } from '../js/spl-meter.js?v=20261226_12';
+import { detectPitchMPM } from '../js/mpm-core.js?v=20261226_12';
 
 export function runV11RegressionCases(logs, assert, generateGuitarWave) {
   // 13. [회귀 #15] 소음측정 표준 L90/MMSE-SPP 바닥소음 추정·고게인(6.6x) 배경험 차단·ADC 클리핑 감지
@@ -190,6 +190,7 @@ export function runV11RegressionCases(logs, assert, generateGuitarWave) {
     const o1 = chrStab.process(formatPitchReading({ detected: true, frequency: baseA4 * Math.pow(2, 48 / 1200), confidence: 0.95, rms: 0.1 }, { mode: 'chromatic' }), 70000, { mode: 'chromatic' });
     const o2 = chrStab.process(formatPitchReading({ detected: true, frequency: baseA4 * Math.pow(2, 52 / 1200), confidence: 0.95, rms: 0.1 }, { mode: 'chromatic' }), 70011, { mode: 'chromatic' });
     assert(o1.chromatic.midi === 69 && o2.chromatic.midi === 69, '크로매틱 반음 경계 1프레임 흔들림에서 음이름이 튀면 안 됨');
+    assert(o2.chromatic.noteName === 'A' && o2.cents > 45, `크로매틱 반음 경계 히스테리시스 noteName/부호 불일치: ${o2.chromatic.noteName} ${o2.cents}`);
 
     const eng = new TunerAudioEngine();
     eng.setTargetString(4);

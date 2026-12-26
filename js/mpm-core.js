@@ -1,8 +1,8 @@
 /**
- * 순수 JS O(N log N) MPM (McLeod Pitch Method) 피치 검출 코어 (v11)
+ * 순수 JS O(N log N) MPM (McLeod Pitch Method) 피치 검출 코어 (v12)
  * - Philip McLeod "A Smarter Way to Find Pitch" (NSDF + 첫 핵심 피크 선택 + 포물선 보간)
- * - 제로 의존성 순수 ES 모듈: AudioWorklet 오디오 스레드 & 메인 스레드 양쪽에서 동일 실행
- * - 진폭 불변(Amplitude-Invariant) NSDF 기반으로 억지 과증폭 없이 1~6현 및 저음량 감쇠 정밀 검출
+ * - 제로 의존성·무할당(Zero-GC) 순수 ES 모듈: AudioWorklet 오디오 스레드 & 메인 스레드 양쪽에서 동일 실행
+ * - 16kHz ~ 384kHz 동적 피크 버퍼 확장 및 경계 가짜 피크 제외 내장
  */
 
 const fftPlanCache = new Map();
@@ -92,17 +92,24 @@ function fftInPlace(re, im, plan, inverse) {
 }
 
 let nsdfCache = null;
-const peakTausBuf = new Int32Array(512);
-const peakValsBuf = new Float32Array(512);
+let peakTausBuf = new Int32Array(512);
+let peakValsBuf = new Float32Array(512);
+
+function writeMpmResult(out, detected, frequency, clarity, rms) {
+  if (out) {
+    out.detected = detected;
+    out.frequency = frequency;
+    out.clarity = clarity;
+    out.rms = rms;
+    return out;
+  }
+  return { detected, frequency, clarity, rms };
+}
 
 /**
- * MPM 피치 검출 실행 (2048 또는 4096 등 2의 거듭제곱 버퍼)
- * @param {Float32Array} buffer
- * @param {number} sampleRate
- * @param {object} options
- * @returns {{ detected: boolean, frequency: number, clarity: number, rms: number }}
+ * MPM 피치 검출 실행 (2의 거듭제곱 버퍼, outObj 전달 시 Zero-GC 무할당 동작)
  */
-export function detectPitchMPM(buffer, sampleRate, options = {}) {
+export function detectPitchMPM(buffer, sampleRate, options = {}, outObj = null) {
   const {
     minFreq = 58.0,
     maxFreq = 1100.0,
@@ -128,7 +135,7 @@ export function detectPitchMPM(buffer, sampleRate, options = {}) {
 
   const rms = Math.sqrt(sumSq / n);
   if (rms < rmsGate || !Number.isFinite(rms)) {
-    return { detected: false, frequency: 0, clarity: 0, rms: 0 };
+    return writeMpmResult(outObj, false, 0, 0, 0);
   }
 
   // 2*N zero-padded FFT로 선형 자기상관 r[tau] O(N log N) 정확 계산
@@ -157,6 +164,11 @@ export function detectPitchMPM(buffer, sampleRate, options = {}) {
   // NSDF[tau] = 2 * r[tau] / m[tau] (진폭 불변, [-1, 1] 범위)
   if (!nsdfCache || nsdfCache.length < n) {
     nsdfCache = new Float32Array(n);
+  }
+  const neededPeaks = Math.max(512, n >> 1);
+  if (peakTausBuf.length < neededPeaks) {
+    peakTausBuf = new Int32Array(neededPeaks);
+    peakValsBuf = new Float32Array(neededPeaks);
   }
   const nsdf = nsdfCache;
 
@@ -204,7 +216,13 @@ export function detectPitchMPM(buffer, sampleRate, options = {}) {
       tau++;
     }
 
-    if (bestTau >= minTau && bestTau <= maxTau - 1 && peakCount < peakTausBuf.length) {
+    if (
+      bestTau >= minTau &&
+      bestTau < maxTau - 1 &&
+      nsdf[bestTau] >= nsdf[bestTau - 1] &&
+      nsdf[bestTau] >= nsdf[bestTau + 1] &&
+      peakCount < peakTausBuf.length
+    ) {
       peakTausBuf[peakCount] = bestTau;
       peakValsBuf[peakCount] = bestVal;
       peakCount++;
@@ -215,10 +233,10 @@ export function detectPitchMPM(buffer, sampleRate, options = {}) {
   }
 
   if (peakCount === 0 || maxPeakVal <= 0) {
-    return { detected: false, frequency: 0, clarity: 0, rms };
+    return writeMpmResult(outObj, false, 0, 0, rms);
   }
 
-  // MPM 핵심 규칙: 전체 최대 피크의 peakThresholdRatio(0.93) 이상인 첫 피크 선택
+  // MPM 핵심 규칙: 전체 최대 피크의 peakThresholdRatio(0.92) 이상인 첫 피크 선택
   const peakCutoff = maxPeakVal * peakThresholdRatio;
   let chosenIdx = -1;
   for (let i = 0; i < peakCount; i++) {
@@ -245,7 +263,7 @@ export function detectPitchMPM(buffer, sampleRate, options = {}) {
   const chosenTau = chosenIdx >= 0 ? peakTausBuf[chosenIdx] : -1;
 
   if (chosenTau < 1 || chosenTau >= maxTau) {
-    return { detected: false, frequency: 0, clarity: 0, rms };
+    return writeMpmResult(outObj, false, 0, 0, rms);
   }
 
   // 3점 포물선 보간(Parabolic Interpolation)으로 서브샘플 정밀도 확보
@@ -269,13 +287,13 @@ export function detectPitchMPM(buffer, sampleRate, options = {}) {
   // ★ 모든 음량에서 clarity 게이트 무조건 적용 (절대 바이패스 없음!)
   const requiredClarity = rms < lowVolumeRms ? Math.max(minClarity, lowVolumeMinClarity) : minClarity;
   if (clarity < requiredClarity) {
-    return { detected: false, frequency: 0, clarity, rms };
+    return writeMpmResult(outObj, false, 0, clarity, rms);
   }
 
   const frequency = sampleRate / refinedTau;
   if (frequency < minFreq || frequency > maxFreq) {
-    return { detected: false, frequency: 0, clarity, rms };
+    return writeMpmResult(outObj, false, 0, clarity, rms);
   }
 
-  return { detected: true, frequency, clarity, rms };
+  return writeMpmResult(outObj, true, frequency, clarity, rms);
 }

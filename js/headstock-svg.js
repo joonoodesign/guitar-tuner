@@ -4,7 +4,7 @@
  * - 활성 현 진동/발광 및 완료 현 에메랄드 하이라이트
  */
 
-import { NOTE_NAMES_SHARP } from './pitch-detector.js?v=20261226_11';
+import { NOTE_NAMES_SHARP } from './pitch-detector.js?v=20261226_12';
 
 // 각 줄(6번~1번)의 너트 슬롯 X좌표 및 튜닝 포스트(기둥) 좌표
 const PEG_GEOMETRY = [

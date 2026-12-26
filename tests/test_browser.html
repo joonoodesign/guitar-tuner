@@ -2,7 +2,7 @@
 <html lang="ko">
 <head>
   <meta charset="UTF-8" />
-  <title>Guitar Tuner v11 (SPL L90/MMSE + Trend-Adaptive Mean + Gain) Regression Suite</title>
+  <title>Guitar Tuner v12 (Timbre Gate + Dual-Band High-E + 3.2s Smart Hold) Regression Suite</title>
 </head>
 <body>
   <pre id="testOutput">RUNNING...</pre>
@@ -13,11 +13,12 @@
       detectPitchYIN,
       analyzeGuitarPitch,
       centsBetween,
-    } from '../js/pitch-detector.js?v=20261226_11';
-    import { PitchStabilizer } from '../js/pitch-stabilizer.js?v=20261226_11';
-    import { TunerAudioEngine } from '../js/audio-engine.js?v=20261226_11';
-    import { AnalogPhaseTracker } from '../js/phase-tracker.js?v=20261226_11';
-    import { runV11RegressionCases } from './v11_regression_cases.js?v=20261226_11';
+    } from '../js/pitch-detector.js?v=20261226_12';
+    import { PitchStabilizer } from '../js/pitch-stabilizer.js?v=20261226_12';
+    import { TunerAudioEngine } from '../js/audio-engine.js?v=20261226_12';
+    import { AnalogPhaseTracker } from '../js/phase-tracker.js?v=20261226_12';
+    import { runV11RegressionCases } from './v11_regression_cases.js?v=20261226_12';
+    import { runV12RegressionCases } from './v12_regression_cases.js?v=20261226_12';
 
     const logs = [];
     function assert(cond, msg) {
@@ -334,6 +335,9 @@
 
         // 13~17. v11 전용 SPL·맥놀이 평균·페그 0 수렴·Breaker 적발 방어 스위트
         runV11RegressionCases(logs, assert, generateGuitarWave);
+
+        // 18~21. v12 전용 기타 고유 음색·높은 E 듀얼밴드·저속 페그 추종·3.2초 스마트 바늘 홀드 스위트
+        await runV12RegressionCases(logs, assert);
 
         window.__TEST_RESULT__ = { ok: true, logs };
         document.getElementById('testOutput').textContent = 'ALL_PASS\n' + logs.join('\n');

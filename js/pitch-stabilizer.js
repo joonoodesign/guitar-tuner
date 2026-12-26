@@ -1,28 +1,27 @@
 /**
- * 소음측정 품질가중(SNR·HNR) 절사평균 + 방향 효율 계수(Directional Coherence) 적응형 피치 안정화 모듈 (v11)
- * - 핵심 원리:
- *   1) 대칭 시간 기반 260ms 슬라이딩 창 + 상·하위 22% 절사 품질가중 평균(n=2~4 중앙값 이상치 방어):
- *      3~6Hz 현 맥놀이('우웅우웅')와 단발 지터를 편향 0%로 상쇄하여 음의 진짜 평균값(meanCents) 추출
- *   2) 탄현 어택 장력 이완 가드(Attack Pitch-Relaxation Guard):
- *      어택 프레임(isAttack)이 창 내에 남아있는 초기 260ms 동안 현 장력 이완으로 음정이 내려앉는 현상을
- *      페그 풀기로 오인하지 않도록 하강 외삽을 차단하여 초기 언더슈트 0% 보장
- *   3) 맥놀이가 상쇄된 meanCents 궤적의 방향 효율 계수(meanEff) + 장기/단기 최소 일관 속도(vCons):
- *      - 줄만 울릴 때: meanEff·vCons 데드존으로 평균값에 바늘 단단히 고정 (진동폭 65~80% 감소)
- *      - 줄감개를 돌릴 때: c_hat = meanCents + gain * vCons * (now - meanTime) 보상으로 지연 없이 0¢ 실시간 수렴
- *   4) 맥놀이 주파수(deltaHz = smoothedFreq - targetFreq) 산출 -> 스트로브 도트 감속·정지 직결
+ * 소음측정 품질가중(SNR·HNR) 절사평균 + 저속 페그 즉각 추종 + 3.2초 홀드 연속성 피치 안정화 모듈 (v12)
+ * - 1) 대칭 시간 기반 260ms 슬라이딩 창 + 상·하위 22% 절사 품질가중 평균:
+ *      3~6Hz 현 맥놀이('우웅우웅')와 단발 지터를 편향 0%로 상쇄하여 음의 평균값(meanCents) 고정
+ * - 2) 저속 미세 페그 회전(3.2 ¢/s ~) 감도 대폭 향상:
+ *      조심스럽게 천천히 줄감개를 돌릴 때도 지연 없이(~85ms) 실시간으로 0¢에 수렴하고 정지 시 무오버슈트 고정
+ * - 3) 3.2초 홀드 연속성(Hold Continuity) 및 많이 풀린 줄(-235c ~ +180c) 줄 바뀜 보호:
+ *      낮은 음 조절 중 잠시 소리가 끊겼다 다시 튕겨도 직전 줄과 낮은 음 맥락을 매끄럽게 이어받아 요요 점프 방지
  */
 
 import {
   GUITAR_STRINGS,
   IN_TUNE_CENTS,
+  NOTE_NAMES_SHARP,
   centsBetween,
   frequencyToChromatic,
   findNearestGuitarString,
   getCoachingText,
-} from './pitch-detector.js?v=20261226_11';
+} from './pitch-detector.js?v=20261226_12';
 
 const WINDOW_MS = 260;
-const MEAN_TRACK_MS = 145;
+const MEAN_TRACK_MS = 185;
+const SHORT_PAUSE_MS = 380;
+const HOLD_CONTINUITY_MS = 3200;
 const MAX_HISTORY = 32;
 
 function clamp(v, lo, hi) {
@@ -37,12 +36,8 @@ export class PitchStabilizer {
   reset() {
     this.activeStringNum = null;
     this.activeChromaticMidi = null;
-    this.pendingChromaticMidi = null;
-    this.pendingChromaticCount = 0;
-    this.pendingStringNum = null;
-    this.pendingStringCount = 0;
-    this.pendingChromaticMidi = null;
-    this.pendingChromaticCount = 0;
+    this.heldStringNum = null;
+    this.heldCents = null;
     this.lastValidTime = 0;
     this.isInTuneState = false;
     this.clearPitchWindow();
@@ -65,14 +60,24 @@ export class PitchStabilizer {
 
   setManualString(stringNumber) {
     this.activeStringNum = stringNumber;
+    this.heldStringNum = stringNumber;
+    this.heldCents = null;
+    this.lastValidTime = 0;
+    this.clearPitchWindow();
+  }
+
+  clearHoldState() {
+    this.heldStringNum = null;
+    this.heldCents = null;
+    this.lastValidTime = 0;
     this.clearPitchWindow();
   }
 
   _computeFrameQuality(raw) {
     const conf = typeof raw.confidence === 'number' ? raw.confidence : 0.85;
-    const clarityW = clamp((conf - 0.65) / 0.30, 0.18, 1.0);
+    const clarityW = clamp((conf - 0.50) / 0.42, 0.16, 1.0);
     const snrW = typeof raw.snrDb === 'number'
-      ? clamp((raw.snrDb - 3.0) / 14.0, 0.25, 1.0)
+      ? clamp((raw.snrDb - 2.5) / 14.0, 0.24, 1.0)
       : 1.0;
     const clipW = raw.isClipped ? 0.14 : 1.0;
     const atkW = raw.isAttack ? 0.08 : 1.0;
@@ -131,8 +136,7 @@ export class PitchStabilizer {
     };
   }
 
-  _filterCents(rawCents, raw, now, isFreshPluck) {
-    // 1) 단발 스파이크(>28c) 1프레임 가드 & 실제 큰 음정 점프(2프레임 연속) 즉시 복구
+  _filterCents(rawCents, raw, now, isFreshPluck, resumeSeedCents = null) {
     let inputCents = rawCents;
     if (!isFreshPluck && this.lastSmoothedCents !== null && Math.abs(rawCents - this.lastSmoothedCents) > 28) {
       if (this.pendingJumpCents !== null && Math.abs(rawCents - this.pendingJumpCents) < 20) {
@@ -151,7 +155,7 @@ export class PitchStabilizer {
 
     const isAtk = Boolean(raw.isAttack);
     if (isAtk) {
-      this.attackGuardUntil = Math.max(this.attackGuardUntil, now + 380);
+      this.attackGuardUntil = Math.max(this.attackGuardUntil, now + 360);
     }
     const q = this._computeFrameQuality(raw);
     this.history.push({ c: inputCents, q, t: now, atk: isAtk });
@@ -159,7 +163,6 @@ export class PitchStabilizer {
       this.history.shift();
     }
 
-    // 최신 3프레임 중앙값 (볼록 결합 상·하한 기준점 -> 외삽 오버슈트 원천 불가능 보장)
     const hLen = this.history.length;
     let recentMed = inputCents;
     if (hLen >= 3) {
@@ -169,7 +172,6 @@ export class PitchStabilizer {
       recentMed = Math.max(Math.min(a, b), Math.min(Math.max(a, b), c));
     }
 
-    // 2) 대칭 260ms 품질가중 절사평균 산출 (3~6Hz 현 맥놀이 상쇄)
     const { meanCents, meanTime } = this._computeTrimmedStats(this.history);
 
     this.meanTrack.push({ mc: meanCents, mt: meanTime, now });
@@ -177,7 +179,6 @@ export class PitchStabilizer {
       this.meanTrack.shift();
     }
 
-    // 3) 평균 궤적의 방향 효율(meanEff) + 장기/단기 최소 일관 속도(vCons) + 볼록 결합 가드
     let targetCents = meanCents;
     let trendGain = 0;
     const mLen = this.meanTrack.length;
@@ -190,7 +191,7 @@ export class PitchStabilizer {
 
       if (dtLong >= 0.015) {
         const netM = lastM.mc - firstM.mc;
-        let pathM = 1.3;
+        let pathM = 0.32;
         for (let i = 1; i < mLen; i++) {
           pathM += Math.abs(this.meanTrack[i].mc - this.meanTrack[i - 1].mc);
         }
@@ -199,7 +200,7 @@ export class PitchStabilizer {
 
         let shortIdx = mLen - 2;
         for (let i = mLen - 2; i >= 0; i--) {
-          if (now - this.meanTrack[i].now >= 55) {
+          if (now - this.meanTrack[i].now >= 60) {
             shortIdx = i;
             break;
           }
@@ -210,21 +211,34 @@ export class PitchStabilizer {
 
         if (vLong * vShort > 0 && !(inAttackRelaxation && vLong < 0)) {
           const sign = vLong > 0 ? 1 : -1;
-          const vCons = sign * Math.min(Math.abs(vLong), Math.abs(vShort));
-          const effGate = clamp((meanEff - 0.36) / 0.24, 0, 1);
-          const velGate = clamp((Math.abs(vCons) - 10.0) / 8.0, 0, 1);
-          trendGain = effGate * velGate;
+          const absLong = Math.abs(vLong);
+          const absShort = Math.abs(vShort);
+          const vCons = sign * Math.min(absLong, absShort);
+          // 등속 저속 회전(vShort≈vLong, >=3.8c/s)은 개방하고, 목표 도착 후 정지·감속(vShort<<vLong) 및 잔여 맥놀이(|netM|<0.95c)는 즉시 제동
+          const decelRatio = absShort / Math.max(0.1, absLong);
+          const decelGate = clamp((decelRatio - 0.55) / 0.25, 0, 1);
+          const netGate = clamp((Math.abs(netM) - 0.95) / 0.65, 0, 1);
+          const effGate = clamp((meanEff - 0.40) / 0.24, 0, 1);
+          const velGate = clamp((Math.abs(vCons) - 3.8) / 5.5, 0, 1);
+          trendGain = decelGate * netGate * effGate * velGate;
 
           if (trendGain > 0.02) {
-            // Stabilizer 창 평균 나이 + 앞단 2048창/PLL 그룹 지연(32ms) 통합 보상
-            const ageSec = clamp((now - meanTime) / 1000 + 0.032, 0, 0.22);
-            const leadComp = clamp(trendGain * vCons * ageSec * 1.06, -16, 16);
+            const ageSec = clamp((now - meanTime) / 1000 + 0.036, 0, 0.25);
+            const leadComp = clamp(trendGain * vCons * ageSec * 1.15, -18, 18);
             const candidate = meanCents + leadComp;
-            // 볼록 결합 클램프: 지연 보상은 최신 중앙값(recentMed)을 따라잡을 뿐 절대 앞질러 오버슈트하지 않음
+            const brakingNearZero = decelRatio < 0.85 || absShort < 18.0;
             if (sign > 0) {
-              targetCents = clamp(candidate, meanCents, Math.max(meanCents, recentMed + 4.8));
+              let hiBound = Math.max(meanCents, recentMed + 4.8);
+              if (brakingNearZero && firstM.mc < -0.6 && meanCents < 1.6) {
+                hiBound = Math.min(hiBound, Math.max(meanCents, 0.45));
+              }
+              targetCents = clamp(candidate, meanCents, hiBound);
             } else {
-              targetCents = clamp(candidate, Math.min(meanCents, recentMed - 4.8), meanCents);
+              let loBound = Math.min(meanCents, recentMed - 4.8);
+              if (brakingNearZero && firstM.mc > 0.6 && meanCents > -1.6) {
+                loBound = Math.max(loBound, Math.min(meanCents, -0.45));
+              }
+              targetCents = clamp(candidate, loBound, meanCents);
             }
           }
         }
@@ -232,21 +246,24 @@ export class PitchStabilizer {
     }
 
     this.trendRatio = trendGain;
-    this.isPegTurning = trendGain >= 0.30;
+    this.isPegTurning = trendGain >= 0.25;
 
-    // 4) 출력 스무딩: 절사평균(260ms) 후단이므로 가벼운 정지 스무딩(τ=65ms) ↔ 페그 회전(τ=12ms)
     if (this.lastSmoothedCents === null) {
-      this.lastSmoothedCents = targetCents;
-      return targetCents;
+      if (resumeSeedCents !== null && Math.abs(targetCents - resumeSeedCents) <= 36) {
+        this.lastSmoothedCents = resumeSeedCents * 0.22 + targetCents * 0.78;
+      } else {
+        this.lastSmoothedCents = targetCents;
+      }
+      return this.lastSmoothedCents;
     }
 
     const prevItem = this.history.length >= 2 ? this.history[this.history.length - 2] : null;
     const dtSec = prevItem ? clamp((now - prevItem.t) / 1000, 0.005, 0.25) : 0.011;
-    const tau = 0.065 * (1 - trendGain) + 0.012 * trendGain;
-    let alpha = 1.0 - Math.exp(-dtSec / Math.max(0.008, tau));
+    const tau = 0.058 * (1 - trendGain) + 0.010 * trendGain;
+    let alpha = 1.0 - Math.exp(-dtSec / Math.max(0.007, tau));
 
-    if (trendGain < 0.10 && Math.abs(targetCents - this.lastSmoothedCents) < 0.50) {
-      alpha *= 0.50;
+    if (trendGain < 0.08 && Math.abs(targetCents - this.lastSmoothedCents) < 0.45) {
+      alpha *= 0.52;
     }
 
     const smoothed = this.lastSmoothedCents + alpha * (targetCents - this.lastSmoothedCents);
@@ -264,20 +281,25 @@ export class PitchStabilizer {
     } = options;
 
     if (!raw || !raw.detected) {
-      if (this.lastValidTime > 0 && now - this.lastValidTime > 360) {
+      const gap = this.lastValidTime > 0 ? now - this.lastValidTime : 0;
+      if (gap > SHORT_PAUSE_MS && this.history.length > 0) {
         this.clearPitchWindow();
+      }
+      if (gap > HOLD_CONTINUITY_MS) {
         if (autoString) {
           this.activeStringNum = null;
           this.activeChromaticMidi = null;
         }
+        this.heldStringNum = null;
+        this.heldCents = null;
       }
       const isUnclear = Boolean(
         raw &&
         typeof raw.snrDb === 'number' &&
-        raw.snrDb >= 7.0 &&
+        raw.snrDb >= 6.5 &&
         typeof raw.confidence === 'number' &&
         raw.confidence > 0.15 &&
-        raw.confidence < 0.74
+        raw.confidence < 0.70
       );
       return {
         detected: false,
@@ -290,14 +312,19 @@ export class PitchStabilizer {
       };
     }
 
-    const isFreshPluck = this.lastValidTime === 0 || (now - this.lastValidTime) > 360;
+    const gapMs = this.lastValidTime > 0 ? now - this.lastValidTime : Infinity;
+    const isFreshPluck = gapMs > SHORT_PAUSE_MS;
+    const withinHoldWindow = gapMs <= HOLD_CONTINUITY_MS;
     this.lastValidTime = now;
 
+    let resumeSeedCents = null;
     if (isFreshPluck) {
       this.clearPitchWindow();
-      if (autoString) {
+      if (!withinHoldWindow && autoString) {
         this.activeStringNum = null;
         this.activeChromaticMidi = null;
+        this.heldStringNum = null;
+        this.heldCents = null;
       }
     }
 
@@ -308,15 +335,19 @@ export class PitchStabilizer {
       } else if (chr.midi !== this.activeChromaticMidi) {
         const lockedTargetFreq = 440.0 * Math.pow(2, (this.activeChromaticMidi - 69) / 12);
         const centsFromLocked = centsBetween(raw.frequency, lockedTargetFreq);
-        // ±50¢ 반음 경계 맥놀이 채터링 방지를 위한 58¢ 히스테리시스 + 3프레임 연속 확인
         if (Math.abs(centsFromLocked) <= 58) {
-          this.pendingChromaticMidi = chr.midi;
-          this.pendingChromaticCount = (this.pendingChromaticMidi === chr.midi ? this.pendingChromaticCount : 0) + 1;
+          if (this.pendingChromaticMidi === chr.midi) {
+            this.pendingChromaticCount++;
+          } else {
+            this.pendingChromaticMidi = chr.midi;
+            this.pendingChromaticCount = 1;
+          }
           if (this.pendingChromaticCount < 3) {
             const noteIdx = ((this.activeChromaticMidi % 12) + 12) % 12;
             const oct = Math.floor(this.activeChromaticMidi / 12) - 1;
             chr = {
               ...chr,
+              noteName: NOTE_NAMES_SHARP[noteIdx],
               midi: this.activeChromaticMidi,
               noteIndex: noteIdx,
               octave: oct,
@@ -336,6 +367,7 @@ export class PitchStabilizer {
         this.pendingChromaticCount = 0;
       }
       const smoothedCents = this._filterCents(chr.cents, raw, now, isFreshPluck);
+      this.heldCents = smoothedCents;
       return this.buildOutput({
         mode,
         targetFreq: chr.targetFreq,
@@ -349,6 +381,7 @@ export class PitchStabilizer {
     }
 
     let targetString = null;
+    let holdPrevCentsWhilePending = false;
     if (!autoString) {
       if (this.activeStringNum !== lockedStringNumber) {
         this.activeStringNum = lockedStringNumber;
@@ -357,20 +390,38 @@ export class PitchStabilizer {
       targetString = GUITAR_STRINGS.find((s) => s.number === lockedStringNumber) || GUITAR_STRINGS[0];
     } else {
       const nearest = findNearestGuitarString(raw.frequency);
-      if (this.activeStringNum === null) {
-        this.activeStringNum = nearest.number;
-        this.pendingStringNum = null;
-        this.pendingStringCount = 0;
-      } else if (nearest.number !== this.activeStringNum) {
-        if (this.pendingStringNum === nearest.number) {
-          this.pendingStringCount++;
-        } else {
-          this.pendingStringNum = nearest.number;
-          this.pendingStringCount = 1;
+      if (isFreshPluck && withinHoldWindow && this.heldStringNum !== null) {
+        const heldStr = GUITAR_STRINGS.find((s) => s.number === this.heldStringNum);
+        if (heldStr) {
+          const centsFromHeld = centsBetween(raw.frequency, heldStr.freq);
+          const closeToPrev = this.heldCents !== null && Math.abs(centsFromHeld - this.heldCents) <= 55;
+          if (nearest.number === heldStr.number || (centsFromHeld >= -235 && centsFromHeld <= 175 && closeToPrev)) {
+            this.activeStringNum = heldStr.number;
+            resumeSeedCents = this.heldCents;
+          } else {
+            this.activeStringNum = nearest.number;
+          }
         }
-        if (this.pendingStringCount >= 3) {
-          this.activeStringNum = nearest.number;
-          this.clearPitchWindow();
+      } else if (this.activeStringNum === null) {
+        this.activeStringNum = nearest.number;
+      } else if (nearest.number !== this.activeStringNum) {
+        const curStr = GUITAR_STRINGS.find((s) => s.number === this.activeStringNum);
+        const centsFromCur = curStr ? centsBetween(raw.frequency, curStr.freq) : 999;
+        const nearOtherCenter = Math.abs(centsBetween(raw.frequency, nearest.freq)) <= 115;
+        if (nearOtherCenter || centsFromCur < -235 || centsFromCur > 175) {
+          if (this.pendingStringNum === nearest.number) {
+            this.pendingStringCount++;
+          } else {
+            this.pendingStringNum = nearest.number;
+            this.pendingStringCount = 1;
+          }
+          if (this.pendingStringCount >= (isFreshPluck ? 1 : 3)) {
+            this.activeStringNum = nearest.number;
+            this.clearPitchWindow();
+          } else if (Math.abs(centsFromCur) > 260 && this.lastSmoothedCents !== null) {
+            // 줄 전환 3프레임 확인 대기 중 옛날 줄 대비 +1200c/-1200c 오차 스파이크가 바늘로 노출되지 않도록 직전 값 홀드
+            holdPrevCentsWhilePending = true;
+          }
         }
       } else {
         this.pendingStringNum = null;
@@ -380,7 +431,11 @@ export class PitchStabilizer {
     }
 
     const rawCents = centsBetween(raw.frequency, targetString.freq);
-    const smoothedCents = this._filterCents(rawCents, raw, now, isFreshPluck);
+    const smoothedCents = holdPrevCentsWhilePending
+      ? this.lastSmoothedCents
+      : this._filterCents(rawCents, raw, now, isFreshPluck, resumeSeedCents);
+    this.heldStringNum = targetString.number;
+    this.heldCents = smoothedCents;
 
     return this.buildOutput({
       mode,

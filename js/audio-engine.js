@@ -1,8 +1,8 @@
 /**
- * Web Audio 마이크 입력 (AudioWorklet + 동시성 잠금 + 트랙 종료 복구 + 선형 게인) & 기준음 엔진 (v11)
+ * Web Audio 마이크 입력 (AudioWorklet + 동시성 잠금 + 트랙 종료 복구 + 선형 게인 + 고역 셸프) & 기준음 엔진 (v12)
  * - startMicrophone() Promise 뮤텍스로 비제스처 자동 시작 vs 사용자 터치 동시 진입 경합 원천 차단
  * - 모바일 통화/잠금 복귀 시 MediaStreamTrack 'ended' 자동 감지 및 재연결 복구 지원
- * - 48kHz 우선 AudioContext 생성 + 96/192kHz 고샘플레이트 인터페이스 자동 창 스케일링(E2 82.4Hz 보존)
+ * - 16kHz 블루투스 HFP ~ 384kHz 고샘플레이트 인터페이스 전 범위 자동 창 스케일링(E2 82.4Hz 주기 보존)
  * - 기준음 재생 중(isReferencePlaying) 및 완료 차임벨(isChimeActive) 역유입 보호 제공
  */
 
@@ -13,6 +13,7 @@ export class TunerAudioEngine {
     this.sourceNode = null;
     this.highpassNode = null;
     this.humNotchNode = null;
+    this.highshelfNode = null;
     this.lowpassNode = null;
     this.preampNode = null;
     this.analyserNode = null;
@@ -129,11 +130,11 @@ export class TunerAudioEngine {
 
     await this.ensureContext();
 
-    // 96kHz/192kHz 오디오 인터페이스 연결 시 E2(82.4Hz) 주기 보존을 위한 창 크기 2의 거듭제곱 스케일링
+    // 16kHz 블루투스 마이크 ~ 384kHz 오디오 인터페이스 전 영역에서 ~42.7ms 분석 창 비율을 보존하는 2의 거듭제곱 스케일링
     const sr = ctx.sampleRate || 48000;
-    const srScale = sr >= 140000 ? 4 : sr >= 80000 ? 2 : 1;
-    const winSize = 2048 * srScale;
-    const hopSize = 512 * srScale;
+    const srScale = sr >= 280000 ? 8 : sr >= 140000 ? 4 : sr >= 80000 ? 2 : sr < 28000 ? 0.5 : 1;
+    const winSize = Math.round(2048 * srScale);
+    const hopSize = Math.round(512 * srScale);
 
     this.sourceNode = ctx.createMediaStreamSource(this.mediaStream);
 
@@ -146,7 +147,13 @@ export class TunerAudioEngine {
     this.humNotchNode.frequency.value = 60;
     this.humNotchNode.Q.value = 5.0;
 
-    const lpFreq = this.mode === 'chromatic' ? 2000 : 1600;
+    // 1·2번줄(B3 247Hz · E4 330Hz)의 낮은 통기타 방사 음압을 보상하는 선형 고역 셸프(+3.5dB, 비선형 왜곡 0%)
+    this.highshelfNode = ctx.createBiquadFilter();
+    this.highshelfNode.type = 'highshelf';
+    this.highshelfNode.frequency.value = 280;
+    this.highshelfNode.gain.value = 3.5;
+
+    const lpFreq = this.mode === 'chromatic' ? 3200 : 2600;
     this.lowpassNode = ctx.createBiquadFilter();
     this.lowpassNode.type = 'lowpass';
     this.lowpassNode.frequency.value = lpFreq;
@@ -160,7 +167,8 @@ export class TunerAudioEngine {
 
     this.sourceNode.connect(this.highpassNode);
     this.highpassNode.connect(this.humNotchNode);
-    this.humNotchNode.connect(this.lowpassNode);
+    this.humNotchNode.connect(this.highshelfNode);
+    this.highshelfNode.connect(this.lowpassNode);
     this.lowpassNode.connect(this.preampNode);
     this.preampNode.connect(this.analyserNode);
 
@@ -170,7 +178,7 @@ export class TunerAudioEngine {
     if (ctx.audioWorklet && typeof AudioWorkletNode !== 'undefined') {
       try {
         if (!this.workletLoaded) {
-          await ctx.audioWorklet.addModule('./js/pitch-worklet.js?v=20261226_11');
+          await ctx.audioWorklet.addModule('./js/pitch-worklet.js?v=20261226_12');
           this.workletLoaded = true;
         }
         this.workletNode = new AudioWorkletNode(ctx, 'guitar-pitch-processor', {
@@ -276,7 +284,7 @@ export class TunerAudioEngine {
     if (!this.preampNode || !this.audioCtx) return;
     const targetGain = this.getTotalPreampGain(mode);
     this.preampNode.gain.setTargetAtTime(targetGain, this.audioCtx.currentTime, 0.03);
-    const lpFreq = mode === 'chromatic' ? 2000 : 1600;
+    const lpFreq = mode === 'chromatic' ? 3200 : 2600;
     if (this.lowpassNode) {
       this.lowpassNode.frequency.setTargetAtTime(lpFreq, this.audioCtx.currentTime, 0.03);
     }

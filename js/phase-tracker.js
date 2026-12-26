@@ -1,12 +1,8 @@
 /**
- * 아날로그 위상 비교기 (Lock-in Amplifier / Multi-Harmonic Phase Vocoder) 모듈 (v11)
- * - 하드웨어 스트로브/아날로그 튜너(Peterson·BOSS·Korg)의 핵심 원리 구현:
- *   타겟 주파수 f0의 1·2·3배음 기준 사인/코사인 파형과 입력 신호를 Hann 창 복소 내적(I/Q)하여
- *   연속 프레임(hop = 512샘플) 간의 위상 회전 속도(Δφ / Δt)로 주파수 오차를 직접 측정.
- * - v11 보강:
- *   1) 원시 ADC 클리핑 프레임에서 고조파 위상 왜곡이 PLL 루프 필터를 오염시키지 않도록 보호
- *   2) PLL 루프 대역폭 최적화 및 MPM 주파수와의 연속 소프트 블렌딩으로 전환 점프 제거
- * - 오디오 스레드(AudioWorklet) 무할당(GC 0건) 설계
+ * 아날로그 위상 비교기 (Lock-in Amplifier / Multi-Harmonic Phase Vocoder) 모듈 (v12)
+ * - 1) 광역(±280c) 25c 격자 로컬 복조(히스테리시스 ±22c)로 많이 풀린 줄부터 정음까지 무앨리어싱 추적
+ * - 2) 절대 샘플 타임라인(absSampleIndex) 및 드롭 즉시 위상 기준 무효화(notifyDrop)로 Cycle-Slip 스파이크 0%
+ * - 3) 사전 할당 결과 객체(_out) 재사용으로 AudioWorklet 오디오 스레드 GC 0건 달성
  */
 
 const TWO_PI = Math.PI * 2;
@@ -16,7 +12,7 @@ function getHannWindow(size) {
   let win = hannCache.get(size);
   if (win) return win;
   win = new Float32Array(size);
-  const scale = TWO_PI / (size - 1);
+  const scale = TWO_PI / Math.max(1, size - 1);
   for (let i = 0; i < size; i++) {
     win[i] = 0.5 * (1 - Math.cos(scale * i));
   }
@@ -36,51 +32,93 @@ export class AnalogPhaseTracker {
     this.windowSize = windowSize;
     this.hopSize = hopSize;
     this.refFreq = 0;
+    this.gridStep = 0;
+    this.localRefFreq = 0;
     this.sampleCount = 0;
+    this.lastSampleIdx = -1;
+    this.lastBufLen = 0;
     this.hasPrev = false;
-    this.hasDelta = false;
+    this.hasFreq = false;
     this.prevRe = new Float64Array(3);
     this.prevIm = new Float64Array(3);
-    this.lastDeltaF = 0;
+    this.lastTrackedFreq = 0;
+    this._out = { locked: false, frequency: 0, lockQuality: 0 };
   }
 
   reset(refFreq = 0) {
     this.refFreq = refFreq;
+    this.gridStep = 0;
+    this.localRefFreq = refFreq;
+    this.lastSampleIdx = -1;
     this.hasPrev = false;
-    this.hasDelta = false;
+    this.hasFreq = false;
     this.prevRe.fill(0);
     this.prevIm.fill(0);
-    this.lastDeltaF = 0;
+    this.lastTrackedFreq = 0;
   }
 
-  /**
-   * 1·2·3배음 복소 위상자(I/Q) 추출 및 직전 프레임 대비 위상 회전 속도로 정밀 주파수 계산
-   */
+  notifyDrop() {
+    this.hasPrev = false;
+    this.lastSampleIdx = -1;
+  }
+
+  _writeOut(locked, frequency, lockQuality) {
+    const out = this._out;
+    out.locked = locked;
+    out.frequency = frequency;
+    out.lockQuality = lockQuality;
+    return out;
+  }
+
   track(buffer, sampleRate, targetFreq, coarseFreq, options = {}) {
-    const { isClipped = false } = options;
+    const { isClipped = false, absSampleIndex = null } = options;
     const n = buffer.length;
+    if (this.lastBufLen !== n) {
+      this.lastBufLen = n;
+      this.hasPrev = false;
+    }
+
     if (!Number.isFinite(targetFreq) || targetFreq <= 0 || !Number.isFinite(coarseFreq) || coarseFreq <= 0 || n < 256) {
       this.reset(0);
-      return { locked: false, frequency: Number.isFinite(coarseFreq) ? coarseFreq : 0, lockQuality: 0 };
+      return this._writeOut(false, Number.isFinite(coarseFreq) ? coarseFreq : 0, 0);
     }
 
     if (Math.abs(targetFreq - this.refFreq) > 0.01) {
       this.reset(targetFreq);
     }
 
-    const coarseCents = 1200 * Math.log2(coarseFreq / targetFreq);
-    if (Math.abs(coarseCents) > 85) {
+    const baseSampleIdx = typeof absSampleIndex === 'number' && Number.isFinite(absSampleIndex)
+      ? absSampleIndex
+      : this.sampleCount;
+    this.sampleCount = baseSampleIdx + this.hopSize;
+
+    // 직전 프레임과의 실제 샘플 간격이 hopSize와 일치하지 않으면(1홉 이상 드롭 발생!) 이전 위상을 폐기해 Cycle-Slip 차단
+    const expectedPrevIdx = baseSampleIdx - this.hopSize;
+    if (this.hasPrev && this.lastSampleIdx >= 0 && Math.abs(this.lastSampleIdx - expectedPrevIdx) > 2) {
       this.hasPrev = false;
-      this.hasDelta = false;
-      this.sampleCount += this.hopSize;
-      return { locked: false, frequency: coarseFreq, lockQuality: 0 };
+    }
+    this.lastSampleIdx = baseSampleIdx;
+
+    const coarseCents = 1200 * Math.log2(coarseFreq / targetFreq);
+    if (Math.abs(coarseCents) > 280) {
+      this.hasPrev = false;
+      this.hasFreq = false;
+      return this._writeOut(false, coarseFreq, 0);
     }
 
+    if (!this.hasPrev && !this.hasFreq) {
+      this.gridStep = Math.round(coarseCents / 25);
+      this.localRefFreq = targetFreq * Math.pow(2, (this.gridStep * 25) / 1200);
+    } else if (Math.abs(coarseCents - this.gridStep * 25) > 22) {
+      this.gridStep = Math.round(coarseCents / 25);
+      this.localRefFreq = targetFreq * Math.pow(2, (this.gridStep * 25) / 1200);
+      this.hasPrev = false;
+    }
+
+    const centerFreq = this.localRefFreq || targetFreq;
     const win = getHannWindow(n);
     const dt = this.hopSize / sampleRate;
     const nyquist = sampleRate * 0.45;
-    const baseSampleIdx = this.sampleCount;
-    this.sampleCount += this.hopSize;
 
     let weightedDeltaF = 0;
     let totalWeight = 0;
@@ -88,7 +126,7 @@ export class AnalogPhaseTracker {
 
     for (let h = 0; h < 3; h++) {
       const k = h + 1;
-      const hkFreq = targetFreq * k;
+      const hkFreq = centerFreq * k;
       if (hkFreq >= nyquist) continue;
 
       const omega = (TWO_PI * hkFreq) / sampleRate;
@@ -126,9 +164,8 @@ export class AnalogPhaseTracker {
 
           if (Math.abs(dPhi) < Math.PI * 0.80) {
             const df = dPhi / (TWO_PI * dt * k);
-            const candFreq = targetFreq + df;
+            const candFreq = centerFreq + df;
             if (candFreq > 0 && Math.abs(1200 * Math.log2(candFreq / coarseFreq)) < 35) {
-              // 하드웨어 클리핑 시 인공 홀수 배음(k=3) 가중치를 억제하고 기음 위주로 보호
               const harmonicScale = isClipped && k > 1 ? 0.25 : (k * k);
               const weight = magSq * harmonicScale;
               weightedDeltaF += df * weight;
@@ -144,35 +181,34 @@ export class AnalogPhaseTracker {
 
     if (!this.hasPrev) {
       this.hasPrev = true;
-      return { locked: false, frequency: coarseFreq, lockQuality: 0 };
+      const bridgeFreq = this.hasFreq
+        ? this.lastTrackedFreq * 0.50 + coarseFreq * 0.50
+        : coarseFreq;
+      this.lastTrackedFreq = bridgeFreq;
+      // 실제 위상차가 계산되지 않은 시드 프레임에서는 locked: false를 반환해 과장된 phaseLocked 가중치 방지
+      return this._writeOut(false, bridgeFreq, 0);
     }
 
     if (totalWeight <= 0 || totalMagSq <= 1e-10) {
-      return { locked: false, frequency: coarseFreq, lockQuality: 0 };
+      return this._writeOut(false, coarseFreq, 0);
     }
 
-    const deltaF = weightedDeltaF / totalWeight;
-    let filteredDeltaF;
-    if (!this.hasDelta) {
-      filteredDeltaF = deltaF;
-      this.hasDelta = true;
+    const measuredFreq = centerFreq + weightedDeltaF / totalWeight;
+    if (!Number.isFinite(measuredFreq) || measuredFreq <= 0) {
+      return this._writeOut(false, coarseFreq, 0);
+    }
+
+    let filteredFreq;
+    if (!this.hasFreq) {
+      filteredFreq = measuredFreq;
+      this.hasFreq = true;
     } else {
-      // 클리핑 시 기존 PLL 위상 속도를 보호(0.84), 정상 시 매끄러운 저지연 PLL 적분(0.64/0.36)
-      const keep = isClipped ? 0.84 : 0.64;
-      filteredDeltaF = this.lastDeltaF * keep + deltaF * (1 - keep);
+      const keep = isClipped ? 0.82 : 0.58;
+      filteredFreq = this.lastTrackedFreq * keep + measuredFreq * (1 - keep);
     }
-    this.lastDeltaF = filteredDeltaF;
-
-    const lockedFreq = targetFreq + filteredDeltaF;
-    if (!Number.isFinite(lockedFreq) || lockedFreq <= 0) {
-      return { locked: false, frequency: coarseFreq, lockQuality: 0 };
-    }
+    this.lastTrackedFreq = filteredFreq;
 
     const lockQuality = Math.min(1, totalWeight / (totalMagSq * 1.5 + 1e-12));
-    return {
-      locked: true,
-      frequency: lockedFreq,
-      lockQuality,
-    };
+    return this._writeOut(true, filteredFreq, lockQuality);
   }
 }

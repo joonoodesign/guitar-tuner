@@ -1,10 +1,9 @@
 /**
- * 소음측정 국제 표준 기반 실시간 레벨·바닥소음·어택·클리핑 계측 모듈 (v11)
+ * 소음측정 국제 표준 기반 실시간 레벨·바닥소음·어택·클리핑 계측 모듈 (v12)
  * - IEC 61672-1 시간가중 Fast(125ms) / Slow(1000ms) 듀얼 지수 RMS
  * - ISO 1996-1 L90 백분위 배경소음 히스토그램(96-bin, O(1) 갱신) +
  *   Gerkmann & Hendriks (2012, IEEE TASLP) 1-pass MMSE-SPP 비정상 바닥소음 추정
- * - 원시 ADC 포화(|raw|>=0.96) + 증폭 과포화(|s|>=0.98) 이중 클리핑 감지 및 96ms 어택 마스킹
- * - NaN/Infinity 오염 원천 방어 및 고정 결과 객체 재사용 설계
+ * - 280Hz 선형 고역 셸프(+3.5dB) 이득을 보정한 원시 ADC 포화 + 증폭 포화 이중 클리핑 감지 및 96ms 어택 마스킹
  */
 
 const HIST_BINS = 96; // -96 dBFS ~ -1 dBFS (1 dB 간격)
@@ -110,10 +109,12 @@ export class SplNoiseAnalyzer {
     const start = n - hop;
     const safeGain = Number.isFinite(totalGain) && totalGain > 0.15 ? totalGain : 2.2;
     const invGain = 1.0 / safeGain;
+    // 프리앰프 앞단 280Hz +3.5dB(~1.50x, 과도 응답 포함 ~1.58x) 고역 셸프로 인해 고주파 정상 신호가 게인을 낮춰도 영구 ADC 클리핑으로 오판되지 않도록 역산 보정
+    const invAdcPeakGain = invGain / 1.58;
 
     let hopSumSq = 0;
     let rawHopSumSq = 0;
-    let rawPeak = 0;
+    let rawAdcPeak = 0;
     let scaledPeak = 0;
     let rawClipSamples = 0;
     let scaledClipSamples = 0;
@@ -122,11 +123,12 @@ export class SplNoiseAnalyzer {
       const s = buffer[i];
       const absS = s < 0 ? -s : s;
       const absRaw = absS * invGain;
+      const absAdc = absS * invAdcPeakGain;
       hopSumSq += s * s;
       rawHopSumSq += absRaw * absRaw;
       if (absS > scaledPeak) scaledPeak = absS;
-      if (absRaw > rawPeak) rawPeak = absRaw;
-      if (absRaw >= 0.95) rawClipSamples++;
+      if (absAdc > rawAdcPeak) rawAdcPeak = absAdc;
+      if (absAdc >= 0.96) rawClipSamples++;
       if (absS >= 0.97) scaledClipSamples++;
     }
 
@@ -146,7 +148,7 @@ export class SplNoiseAnalyzer {
     const hopRms = Math.sqrt(hopEnergy);
     const rawHopRms = Math.sqrt(rawHopEnergy);
     // 원시 ADC 하드웨어 포화 또는 과도한 게인 슬라이더로 인한 증폭 포화 모두 감지 (게인 하향 시 해소 가능)
-    const isClipped = rawPeak >= 0.96 || rawClipSamples >= 3 || scaledPeak >= 0.985 || scaledClipSamples >= 4;
+    const isClipped = rawAdcPeak >= 0.97 || rawClipSamples >= 3 || scaledPeak >= 0.985 || scaledClipSamples >= 4;
 
     const dt = elapsedSec > 0.002 && elapsedSec < 0.25
       ? elapsedSec

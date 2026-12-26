@@ -1,12 +1,19 @@
 /**
- * 실시간 튜닝 게이지 캔버스 렌더러 (v11)
- * - 기본 모드('analog'): 클래식 스튜디오 아날로그 부채꼴 바늘 계기판(-50c ~ 0 ~ +50c)
- *   · IEC 60268-10 PPM 과감쇠(ζ=1.08) + 연속 추세 비례 ω(8.4 ~ 17.5) -> 모드 전환 덜컥거림 0%, 오버슈트 0%
- *   · 아날로그 맥놀이 감속 스트로브 도트 아크(Δf = f - f_target Hz):
- *     줄감개를 돌려 0 Hz에 가까워질수록 도트 흐름이 실시간 감속하다가 정음 순간 완전히 정지
- *   · 대기 시 좌측 휴식 위치(-0.96) 복귀
- * - 전환 모드('bubble'): GuitarTuna 스타일 좌우 이동 원형 버블 + 꼬리선
+ * 실시간 튜닝 게이지 캔버스 렌더러 (v12)
+ * - 1) 3.2초 스마트 바늘 홀드(Pitch Hold):
+ *      줄 소리가 감쇠해 감지가 멈춰도 바늘이 바닥으로 추락하지 않고 마지막 측정된 낮은 음(예: -28¢) 위치를
+ *      3.2초 동안 그대로 유지해 연주자가 바늘을 보며 여유 있게 페그를 조절하고 다음 탄현과 자연스럽게 연결
+ * - 2) 완전 대기(Idle) 시 중앙(0) 반투명 대기 바늘:
+ *      기존 좌측 바닥(-0.96) 대기 위치를 폐기해 '좌측 활성 바늘 = 무조건 음이 낮음'으로 혼동 0% 달성
+ * - 3) 듀얼 레인지 광역 비선형 눈금(중앙 ±30¢ 정밀 62% + 바깥 ±30~±250¢ 연속 매핑) 및 ±299¢ 실제 숫자 표시:
+ *      많이 풀린 줄(-150¢ 등)을 감아 올릴 때도 처음부터 바늘과 숫자가 멈추지 않고 실시간 상승
  */
+
+import { drawBubbleGaugeFrame } from './ui-controls.js?v=20261226_12';
+
+export const PITCH_HOLD_MS = 3200;
+const ANALOG_TICKS = [-100, -60, -30, -20, -10, -5, 0, 5, 10, 20, 30, 60, 100];
+const ANALOG_LABELS = [-100, -30, 0, 30, 100];
 
 export class TunerPitchCanvas {
   constructor(canvas) {
@@ -18,13 +25,14 @@ export class TunerPitchCanvas {
 
     this.displayStyle = 'analog';
     this.active = false;
+    this.isHolding = false;
     this.trendRatio = 0;
     this.isPegTurning = false;
     this.deltaHz = 0;
     this.strobePhase = 0;
-    this.targetNormX = -0.96;
+    this.targetNormX = 0;
     this.currentNormX = 0;
-    this.springPos = -0.96;
+    this.springPos = 0;
     this.springVel = 0;
     this.lastRenderTime = 0;
 
@@ -49,23 +57,27 @@ export class TunerPitchCanvas {
   setDisplayStyle(style) {
     this.displayStyle = style === 'bubble' ? 'bubble' : 'analog';
     this.trail = [];
+    const visible = this.active || this.isHolding;
     if (this.displayStyle === 'analog') {
-      this.targetNormX = this.active ? this.centsToAnalogNorm(this.rawCents) : -0.96;
+      this.targetNormX = visible ? this.centsToAnalogNorm(this.rawCents) : 0;
       this.springPos = this.targetNormX;
       this.springVel = 0;
     } else {
-      this.targetNormX = this.active ? this.centsToBubbleNorm(this.rawCents) : 0;
+      this.targetNormX = visible ? this.centsToBubbleNorm(this.rawCents) : 0;
       this.currentNormX = this.targetNormX;
     }
   }
 
   reset() {
     this.active = false;
+    this.isHolding = false;
     this.trendRatio = 0;
     this.isPegTurning = false;
     this.deltaHz = 0;
-    this.targetNormX = -0.96;
+    this.targetNormX = 0;
+    this.springPos = 0;
     this.springVel = 0;
+    this.lastSignalTime = 0;
     this.inTune = false;
     this.lockedSuccess = false;
     this.trail = [];
@@ -82,27 +94,42 @@ export class TunerPitchCanvas {
     this.ctx.setTransform(this.dpr, 0, 0, this.dpr, 0, 0);
   }
 
+  /**
+   * 중앙 ±30c 정밀 구간(62%) + ±30~±100c 조절 구간(24%) + ±100~±250c 광역 구간(12%) 연속 매핑
+   */
   centsToAnalogNorm(cents) {
     const sign = cents < 0 ? -1 : 1;
     const absC = Math.abs(cents);
-    if (absC <= 50) {
-      return (cents / 50) * 0.88;
+    if (absC <= 30) {
+      return (cents / 30) * 0.62;
     }
-    const extra = Math.min(1, (absC - 50) / 100);
-    return sign * (0.88 + extra * 0.12);
+    if (absC <= 100) {
+      return sign * (0.62 + ((absC - 30) / 70) * 0.24);
+    }
+    const extra = Math.min(1, (absC - 100) / 150);
+    return sign * (0.86 + extra * 0.12);
   }
 
   centsToBubbleNorm(cents) {
     const sign = cents < 0 ? -1 : 1;
     const absC = Math.abs(cents);
-    return sign * (absC / (absC + 38));
+    return sign * (absC / (absC + 42));
   }
 
-  pushReading(reading, lockedSuccess = false) {
-    const now = performance.now();
+  pushReading(reading, lockedSuccess = false, now = performance.now()) {
     if (!reading || !reading.detected) {
-      if (now - this.lastSignalTime > 550) {
+      const elapsed = this.lastSignalTime > 0 ? now - this.lastSignalTime : Infinity;
+      if (elapsed <= PITCH_HOLD_MS) {
+        // 3.2초 스마트 홀드: 마지막 측정 위치·숫자·코칭을 그대로 유지하되 외부 잠금 해제 시 정음 체크도 동기화
         this.active = false;
+        this.isHolding = true;
+        this.trendRatio = 0;
+        this.isPegTurning = false;
+        this.deltaHz = 0;
+        this.lockedSuccess = Boolean(lockedSuccess && this.inTune);
+      } else {
+        this.active = false;
+        this.isHolding = false;
         this.trendRatio = 0;
         this.isPegTurning = false;
         this.deltaHz = 0;
@@ -111,9 +138,10 @@ export class TunerPitchCanvas {
       return;
     }
 
-    const wasActive = this.active;
+    const wasCompletelyIdle = !this.active && !this.isHolding;
     this.lastSignalTime = now;
     this.active = true;
+    this.isHolding = false;
     this.trendRatio = typeof reading.trendRatio === 'number' ? reading.trendRatio : 0;
     this.isPegTurning = Boolean(reading.isPegTurning);
     this.deltaHz = typeof reading.deltaHz === 'number' ? reading.deltaHz : 0;
@@ -121,21 +149,23 @@ export class TunerPitchCanvas {
     this.targetNormX = this.displayStyle === 'analog'
       ? this.centsToAnalogNorm(reading.cents)
       : this.centsToBubbleNorm(reading.cents);
-    if (!wasActive) {
-      // 대기 좌측 휴식(-0.96)에서 첫 타현 감지 시 바늘 소프트 시드 및 라벨 즉시 동기화
-      this.springPos = this.springPos * 0.28 + this.targetNormX * 0.72;
+
+    if (wasCompletelyIdle) {
+      // 완전 대기 상태에서 첫 타현 감지 시 스윙 지연 없이 측정 위치로 즉시 안착
+      this.springPos = this.targetNormX;
+      this.currentNormX = this.targetNormX;
       this.springVel = 0;
       this.stableDisplayValue = reading.displayValue;
       this.lastLabelUpdate = now;
     }
     this.displayValue = reading.displayValue;
 
-    const interval = this.isPegTurning ? 80 : 160;
+    const interval = this.isPegTurning ? 65 : 135;
     const nearExactZero = Math.abs(reading.cents) < 0.45 && this.stableDisplayValue !== 0;
-    const hysteresisOk = nearExactZero || Math.abs(reading.cents - this.stableDisplayValue) >= 0.68;
+    const hysteresisOk = nearExactZero || Math.abs(reading.cents - this.stableDisplayValue) >= 0.62;
     if (
       (now - this.lastLabelUpdate >= interval && hysteresisOk) ||
-      Math.abs(this.displayValue - this.stableDisplayValue) >= 3
+      Math.abs(this.displayValue - this.stableDisplayValue) >= 2
     ) {
       this.stableDisplayValue = this.displayValue;
       this.lastLabelUpdate = now;
@@ -155,19 +185,26 @@ export class TunerPitchCanvas {
   }
 
   stepSpring(target, dt) {
-    // 연속 비례 고유진동수(8.4 ~ 17.4): 토글 점프 없이 정지 시 묵직한 평균 고정 + 페그 회전 시 즉각 추종
-    const omega = !this.active ? 6.6 : (8.4 + 9.0 * this.trendRatio);
-    const zeta = 1.08;
+    const omega = this.active
+      ? (12.2 + 11.5 * this.trendRatio)
+      : (this.isHolding ? 10.0 : 6.5);
+    const zeta = 1.06;
     const acc = omega * omega * (target - this.springPos) - 2 * zeta * omega * this.springVel;
     this.springVel += acc * dt;
     this.springPos += this.springVel * dt;
-    if (Math.abs(this.springPos) > 1.05) {
-      this.springPos = Math.sign(this.springPos) * 1.05;
+    if (Math.abs(this.springPos) > 1.04) {
+      this.springPos = Math.sign(this.springPos) * 1.04;
       this.springVel *= 0.2;
     }
   }
 
   render(now = performance.now()) {
+    // 렌더 루프에서도 홀드 만료 시간을 점검하여 정확히 3.2초 후 대기 복귀
+    if (!this.active && this.isHolding && this.lastSignalTime > 0 && now - this.lastSignalTime > PITCH_HOLD_MS) {
+      this.isHolding = false;
+      this.lockedSuccess = false;
+    }
+
     const dt = this.lastRenderTime > 0
       ? Math.min(0.05, Math.max(0.004, (now - this.lastRenderTime) / 1000))
       : 0.016;
@@ -176,7 +213,7 @@ export class TunerPitchCanvas {
     if (this.displayStyle === 'analog') {
       this.renderAnalogGauge(now, dt);
     } else {
-      this.renderBubbleGauge(now);
+      drawBubbleGaugeFrame(this, now, dt);
     }
   }
 
@@ -191,11 +228,12 @@ export class TunerPitchCanvas {
 
     ctx.clearRect(0, 0, w, h);
 
-    const target = this.active ? this.targetNormX : -0.96;
+    const hasPitch = this.active || this.isHolding;
+    const target = hasPitch ? this.targetNormX : 0.0;
     this.stepSpring(target, dt);
 
-    const showCheck = this.active && this.lockedSuccess;
-    const nearZero = this.active && this.inTune;
+    const showCheck = hasPitch && this.lockedSuccess;
+    const nearZero = hasPitch && this.inTune;
 
     // 1) 배경 원호 트랙 및 중앙 ±2.5c 정음 호
     ctx.save();
@@ -206,26 +244,28 @@ export class TunerPitchCanvas {
     ctx.lineCap = 'round';
     ctx.stroke();
 
-    const okHalfAngle = (2.5 / 50) * 0.88 * maxAngle;
+    const okHalfAngle = Math.abs(this.centsToAnalogNorm(2.5)) * maxAngle;
     ctx.beginPath();
     ctx.arc(centerX, pivotY, radius, -Math.PI / 2 - okHalfAngle, -Math.PI / 2 + okHalfAngle);
-    ctx.strokeStyle = showCheck ? '#18e874' : 'rgba(24, 232, 116, 0.48)';
+    ctx.strokeStyle = showCheck ? '#18e874' : 'rgba(24, 232, 116, 0.50)';
     ctx.lineWidth = 9;
     ctx.stroke();
 
-    // 1-1) 맥놀이 주파수(ΔHz) 감속 스트로브 도트 아크 (0.0Hz에 가까워질수록 느려지다 정음 시 정지)
-    if (this.active) {
-      const effHz = showCheck ? 0 : Math.max(-6.5, Math.min(6.5, this.deltaHz));
-      this.strobePhase = (this.strobePhase + effHz * dt * 1.15) % 1.0;
-      if (this.strobePhase < 0) this.strobePhase += 1.0;
-
+    // 1-1) 맥놀이 주파수(ΔHz) 감속 스트로브 도트 아크 (실시간 울림 중 회전, 홀드 중 정지 표시)
+    if (hasPitch) {
+      if (this.active) {
+        const effHz = showCheck ? 0 : Math.max(-6.5, Math.min(6.5, this.deltaHz));
+        this.strobePhase = (this.strobePhase + effHz * dt * 1.15) % 1.0;
+        if (this.strobePhase < 0) this.strobePhase += 1.0;
+      }
       const strobeR = radius - 19;
       const dotCount = 11;
+      const holdFade = this.active ? 1.0 : 0.55;
       for (let i = 0; i < dotCount; i++) {
-        const u = ((i + this.strobePhase) / dotCount) * 2 - 1; // -1 .. +1
+        const u = ((i + this.strobePhase) / dotCount) * 2 - 1;
         if (Math.abs(u) > 0.92) continue;
         const ang = -Math.PI / 2 + u * maxAngle;
-        const edgeFade = 1 - Math.pow(Math.abs(u) / 0.92, 2);
+        const edgeFade = (1 - Math.pow(Math.abs(u) / 0.92, 2)) * holdFade;
         ctx.beginPath();
         ctx.arc(
           centerX + Math.cos(ang) * strobeR,
@@ -242,13 +282,14 @@ export class TunerPitchCanvas {
     }
     ctx.restore();
 
-    // 2) 아날로그 눈금 (-50 ~ +50, 5c 단위)
+    // 2) 듀얼 레인지 아날로그 눈금 (-100 ~ -30 ~ 0 ~ +30 ~ +100)
     ctx.save();
-    for (let c = -50; c <= 50; c += 5) {
-      const norm = (c / 50) * 0.88;
+    for (let i = 0; i < ANALOG_TICKS.length; i++) {
+      const c = ANALOG_TICKS[i];
+      const norm = this.centsToAnalogNorm(c);
       const angle = -Math.PI / 2 + norm * maxAngle;
       const isZero = c === 0;
-      const isMajor = c % 10 === 0;
+      const isMajor = c === -100 || c === -30 || c === 0 || c === 30 || c === 100;
       const outerR = radius + (isZero ? 8 : isMajor ? 5 : 2);
       const innerR = radius - (isZero ? 14 : isMajor ? 11 : 6);
 
@@ -259,15 +300,15 @@ export class TunerPitchCanvas {
         ? (showCheck ? '#18e874' : 'rgba(24, 232, 116, 0.9)')
         : isMajor
           ? 'rgba(255, 255, 255, 0.55)'
-          : 'rgba(255, 255, 255, 0.22)';
+          : 'rgba(255, 255, 255, 0.24)';
       ctx.lineWidth = isZero ? 2.6 : isMajor ? 1.6 : 1.0;
       ctx.stroke();
 
-      if (c === -50 || c === -25 || c === 0 || c === 25 || c === 50) {
+      if (ANALOG_LABELS.includes(c)) {
         const labelR = radius + 18;
         ctx.font = isZero
           ? '700 11px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif'
-          : '600 10px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif';
+          : '600 9.5px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif';
         ctx.fillStyle = isZero ? '#18e874' : 'rgba(255, 255, 255, 0.45)';
         ctx.textAlign = 'center';
         ctx.textBaseline = 'middle';
@@ -310,11 +351,11 @@ export class TunerPitchCanvas {
     ctx.fill();
     ctx.restore();
 
-    // 4) 아날로그 과감쇠 물리 바늘
+    // 4) 아날로그 과감쇠 물리 바늘 (홀드 중 위치 고정 및 은은한 투명도, 대기 중 중앙 반투명)
     const needleAngle = -Math.PI / 2 + this.springPos * maxAngle;
     const absVal = Math.abs(this.stableDisplayValue);
-    let needleColor = 'rgba(255, 255, 255, 0.35)';
-    if (this.active) {
+    let needleColor = 'rgba(255, 255, 255, 0.22)';
+    if (hasPitch) {
       if (showCheck || nearZero) needleColor = '#18e874';
       else if (absVal <= 8) needleColor = '#ffb545';
       else needleColor = '#ff5a52';
@@ -327,9 +368,10 @@ export class TunerPitchCanvas {
     const perpY = Math.cos(needleAngle);
 
     ctx.save();
-    if (this.active) {
+    ctx.globalAlpha = this.active ? 1.0 : (this.isHolding ? 0.78 : 0.65);
+    if (hasPitch) {
       ctx.shadowColor = needleColor;
-      ctx.shadowBlur = showCheck ? 16 : 8;
+      ctx.shadowBlur = showCheck ? 16 : (this.active ? 8 : 4);
     }
     ctx.fillStyle = needleColor;
     ctx.beginPath();
@@ -354,15 +396,17 @@ export class TunerPitchCanvas {
     ctx.fill();
     ctx.restore();
 
-    // 5) 코칭 문구 및 보조 센트 표시
+    // 5) 코칭 문구 및 센트 표시 (홀드 상태 안내 포함)
     ctx.save();
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
-    if (this.active) {
-      const clamped = Math.max(-99, Math.min(99, this.stableDisplayValue));
-      const centsLabel = showCheck ? '✓ 정음' : (clamped > 0 ? `+${clamped}¢` : `${clamped}¢`);
+    if (hasPitch) {
+      const clamped = Math.max(-299, Math.min(299, this.stableDisplayValue));
+      const baseLabel = showCheck ? '✓ 정음' : (clamped > 0 ? `+${clamped}¢` : `${clamped}¢`);
+      const centsLabel = (!this.active && this.isHolding && !showCheck) ? `${baseLabel} · 유지` : baseLabel;
       ctx.font = '700 13.5px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif';
       ctx.fillStyle = needleColor;
+      ctx.globalAlpha = this.active ? 1.0 : 0.85;
       ctx.fillText(centsLabel, centerX, pivotY - radius * 0.42);
 
       if (this.coachingText) {
@@ -374,123 +418,7 @@ export class TunerPitchCanvas {
       const pulse = 0.42 + 0.14 * Math.sin(now * 0.003);
       ctx.font = '500 12.5px "Pretendard", -apple-system, BlinkMacSystemFont, "Malgun Gothic", sans-serif';
       ctx.fillStyle = `rgba(255, 255, 255, ${pulse.toFixed(3)})`;
-      ctx.fillText('소음 차폐 · 평균 안정 튜너 대기 중', centerX, pivotY - radius * 0.34);
-    }
-    ctx.restore();
-  }
-
-  renderBubbleGauge(now) {
-    const ctx = this.ctx;
-    const w = this.width;
-    const h = this.height;
-    const centerX = w * 0.5;
-    const bubbleY = Math.round(h * 0.34);
-    const maxOffsetX = Math.min(w * 0.39, 155);
-
-    ctx.clearRect(0, 0, w, h);
-
-    const step = 24;
-    ctx.save();
-    ctx.strokeStyle = 'rgba(255, 255, 255, 0.042)';
-    ctx.lineWidth = 1;
-    for (let dx = step; dx < w * 0.5 - 28; dx += step) {
-      ctx.beginPath();
-      ctx.moveTo(centerX - dx, 12);
-      ctx.lineTo(centerX - dx, h - 14);
-      ctx.moveTo(centerX + dx, 12);
-      ctx.lineTo(centerX + dx, h - 14);
-      ctx.stroke();
-    }
-    for (let y = 22; y < h - 14; y += step) {
-      ctx.beginPath();
-      ctx.moveTo(36, y);
-      ctx.lineTo(w - 36, y);
-      ctx.stroke();
-    }
-    ctx.restore();
-
-    const showCheck = this.active && this.lockedSuccess;
-    const nearZero = this.active && this.inTune;
-
-    ctx.save();
-    ctx.strokeStyle = showCheck ? '#18e874' : nearZero ? 'rgba(24, 232, 116, 0.65)' : 'rgba(255, 255, 255, 0.28)';
-    ctx.lineWidth = showCheck ? 2.4 : 1.6;
-    ctx.beginPath();
-    ctx.moveTo(centerX, 10);
-    ctx.lineTo(centerX, h - 12);
-    ctx.stroke();
-    ctx.restore();
-
-    if (this.active) {
-      const rate = 0.22 + 0.35 * this.trendRatio;
-      this.currentNormX += (this.targetNormX - this.currentNormX) * rate;
-      this.trail.unshift({ x: centerX + this.currentNormX * maxOffsetX, time: now, green: showCheck || nearZero });
-    } else {
-      this.currentNormX += (0 - this.currentNormX) * 0.14;
-    }
-
-    const trailDuration = 1200;
-    while (this.trail.length > 0 && now - this.trail[this.trail.length - 1].time > trailDuration) {
-      this.trail.pop();
-    }
-
-    if (this.trail.length > 1) {
-      const spanY = (h - 16) - bubbleY;
-      ctx.save();
-      ctx.lineCap = 'round';
-      for (let i = 0; i < this.trail.length - 1; i++) {
-        const p0 = this.trail[i];
-        const p1 = this.trail[i + 1];
-        const y0 = bubbleY + 20 + ((now - p0.time) / trailDuration) * (spanY - 20);
-        const y1 = bubbleY + 20 + ((now - p1.time) / trailDuration) * (spanY - 20);
-        const alpha = Math.max(0, (1 - (now - p1.time) / trailDuration) * 0.7);
-        ctx.strokeStyle = p0.green ? `rgba(24,232,116,${alpha.toFixed(3)})` : `rgba(255,118,98,${alpha.toFixed(3)})`;
-        ctx.lineWidth = 2.2;
-        ctx.beginPath();
-        ctx.moveTo(p0.x, y0);
-        ctx.lineTo(p1.x, y1);
-        ctx.stroke();
-      }
-      ctx.restore();
-    }
-
-    const bubbleX = centerX + this.currentNormX * maxOffsetX;
-    const radius = 21;
-    ctx.save();
-    if (!this.active) {
-      ctx.strokeStyle = 'rgba(255,255,255,0.45)';
-      ctx.lineWidth = 2.2;
-      ctx.beginPath();
-      ctx.arc(centerX, bubbleY, 18, 0, Math.PI * 2);
-      ctx.stroke();
-      ctx.restore();
-      return;
-    }
-
-    const color = (showCheck || nearZero) ? '#18e874' : Math.abs(this.stableDisplayValue) <= 8 ? '#ffb545' : '#ff5a52';
-    ctx.fillStyle = showCheck ? '#16d96b' : 'rgba(20, 22, 27, 0.92)';
-    ctx.strokeStyle = color;
-    ctx.lineWidth = 2.4;
-    ctx.beginPath();
-    ctx.arc(bubbleX, bubbleY, radius, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.stroke();
-
-    if (showCheck) {
-      ctx.strokeStyle = '#091f12';
-      ctx.lineWidth = 3.2;
-      ctx.beginPath();
-      ctx.moveTo(bubbleX - 7, bubbleY + 0.5);
-      ctx.lineTo(bubbleX - 1.8, bubbleY + 6);
-      ctx.lineTo(bubbleX + 8, bubbleY - 5.5);
-      ctx.stroke();
-    } else {
-      const clamped = Math.max(-99, Math.min(99, this.stableDisplayValue));
-      ctx.fillStyle = '#ffffff';
-      ctx.font = '700 13.5px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif';
-      ctx.textAlign = 'center';
-      ctx.textBaseline = 'middle';
-      ctx.fillText(clamped > 0 ? `+${clamped}` : `${clamped}`, bubbleX, bubbleY + 0.5);
+      ctx.fillText('기타 음색 전용 · 줄을 튕겨 주세요', centerX, pivotY - radius * 0.34);
     }
     ctx.restore();
   }

@@ -5,8 +5,8 @@ import {
   detectPitchYIN,
   analyzeGuitarPitch,
   centsBetween,
-} from '../js/pitch-detector.js';
-import { PitchStabilizer } from '../js/pitch-stabilizer.js';
+} from '../js/pitch-detector.js?v=20261226_12';
+import { PitchStabilizer } from '../js/pitch-stabilizer.js?v=20261226_12';
 
 const SAMPLE_RATE = 48000;
 const BUFFER_SIZE = 2048;

@@ -1,11 +1,11 @@
 /**
- * MPM 기반 기타 피치 분석 & 음정 매핑 모듈 (v11)
+ * MPM 기반 기타 피치 분석 & 음정 매핑 모듈 (v12)
  * - 순수 JS O(N log N) MPM 코어(js/mpm-core.js) 래핑
  * - AudioWorklet 소음측정(SPL: snrDb, meterLevel, noiseFloorNorm, isAttack, isClipped) 메타데이터 보존 전달
  * - 기존 회귀 테스트 호환(ensurePitchEngine, detectPitchYIN, analyzeGuitarPitch) 100% 유지
  */
 
-import { detectPitchMPM } from './mpm-core.js?v=20261226_11';
+import { detectPitchMPM } from './mpm-core.js?v=20261226_12';
 
 export const A4_FREQ = 440.0;
 
@@ -52,8 +52,8 @@ export function detectPitchYIN(buffer, sampleRate, options = {}) {
     maxFreq,
     rmsGate,
     minClarity: minConfidence,
-    lowVolumeRms: 0.0012,
-    lowVolumeMinClarity: Math.max(minConfidence, 0.80),
+    lowVolumeRms: 0,
+    lowVolumeMinClarity: minConfidence,
     peakThresholdRatio: 0.92,
   });
 
@@ -181,7 +181,7 @@ export function analyzeGuitarPitch(buffer, sampleRate, config = {}) {
   const pitch = detectPitchYIN(buffer, sampleRate, {
     rmsGate,
     minFreq: mode === 'chromatic' ? 58 : 68,
-    maxFreq: mode === 'chromatic' ? 1100 : 750,
+    maxFreq: mode === 'chromatic' ? 1100 : 465,
     minConfidence: 0.74,
   });
 
