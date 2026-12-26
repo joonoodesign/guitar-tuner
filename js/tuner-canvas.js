@@ -72,6 +72,9 @@ export class TunerPitchCanvas {
     this.inTune = reading.inTune;
     // 초록 체크(✓) 변환은 스쳐 지나갈 때가 아니라 연속 안정(lockedSuccess)이 확정되었을 때만 표시!
     this.lockedSuccess = lockedSuccess && reading.inTune;
+    if (!this.inTune) {
+      this.rippleAlpha = 0;
+    }
     this.coachingText = reading.coachingText;
   }
 

@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import {
   GUITAR_STRINGS,
+  ensurePitchEngine,
   detectPitchYIN,
   analyzeGuitarPitch,
   centsBetween,
@@ -29,6 +30,8 @@ function generateGuitarWave(freq, sampleRate = SAMPLE_RATE, length = BUFFER_SIZE
   }
   return buf;
 }
+
+await ensurePitchEngine();
 
 for (const str of GUITAR_STRINGS) {
   const res = detectPitchYIN(generateGuitarWave(str.freq), SAMPLE_RATE, { rmsGate: 0.01 });

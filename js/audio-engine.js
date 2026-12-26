@@ -1,8 +1,8 @@
 /**
- * Web Audio 마이크 입력 & 실제 기타 줄 소리(Karplus-Strong) 합성 엔진
+ * Web Audio 마이크 입력 & 0.00센트 정밀 기타 기준음(PeriodicWave) 합성 엔진 (v6)
  * - 스마트폰 OS 자동 노이즈 억제 해제(서스테인 끊김 방지)
- * - 일렉기타 언플러그드 초고감도 프리앰프 증폭 (4.5x)
- * - 외부 MP3 없이 순수 물리 모델링 기타 줄 기준음 & '띵!' 완료 차임벨 합성
+ * - 기존 Karplus-Strong 정수 주기 반올림(+3센트 오차) 폐기 -> 하드웨어 클럭 PeriodicWave 배음 오실레이터(0.000센트 정음)
+ * - 줄 버튼 연속 터치 시 이전 기준음을 즉시 정리해 화음 간섭 원천 차단
  */
 
 export class TunerAudioEngine {
@@ -11,19 +11,26 @@ export class TunerAudioEngine {
     this.mediaStream = null;
     this.sourceNode = null;
     this.highpassNode = null;
-    this.lowpassNode = null;
     this.preampNode = null;
     this.analyserNode = null;
     this.timeBuffer = null;
     this.isListening = false;
     this.mode = 'acoustic';
     this.soundEnabled = true;
+    this.activeRefNodes = null;
+    this.waveCache = null;
+    this.chimeActiveUntil = 0;
+  }
+
+  isChimeActive() {
+    return performance.now() < this.chimeActiveUntil;
   }
 
   ensureContext() {
     if (!this.audioCtx) {
       const AudioContextClass = window.AudioContext || window.webkitAudioContext;
       this.audioCtx = new AudioContextClass();
+      this.waveCache = null;
     }
     if (this.audioCtx.state === 'suspended') {
       this.audioCtx.resume();
@@ -43,7 +50,6 @@ export class TunerAudioEngine {
 
     const ctx = this.ensureContext();
 
-    // 스마트폰 OS가 기타 울림을 배경 소음으로 오인해 깎아버리지 않도록 Raw 오디오 제약 요청
     this.mediaStream = await navigator.mediaDevices.getUserMedia({
       audio: {
         echoCancellation: { ideal: false },
@@ -56,14 +62,14 @@ export class TunerAudioEngine {
 
     this.sourceNode = ctx.createMediaStreamSource(this.mediaStream);
 
-    // 에어컨·발소리 초저역 험(<55Hz) 및 고주파 피크 마찰음(>1200Hz)만 깔끔히 정리 (통기타 바디 공명음 과증폭 방지)
+    // 40Hz 미만 초저역 진동과 900Hz 이상 고주파(자체 완료 차임벨 1318~1760Hz 스피커 역유입) 차단
     this.highpassNode = ctx.createBiquadFilter();
     this.highpassNode.type = 'highpass';
-    this.highpassNode.frequency.value = 55;
+    this.highpassNode.frequency.value = 40;
 
     this.lowpassNode = ctx.createBiquadFilter();
     this.lowpassNode.type = 'lowpass';
-    this.lowpassNode.frequency.value = this.mode === 'chromatic' ? 1500 : 1200;
+    this.lowpassNode.frequency.value = this.mode === 'chromatic' ? 1150 : 880;
 
     this.preampNode = ctx.createGain();
     this.updateModePreamp(this.mode);
@@ -105,16 +111,18 @@ export class TunerAudioEngine {
 
   updateModePreamp(mode) {
     if (!this.preampNode || !this.audioCtx) return;
-    // 일렉기타 앰프 미연결 생소리는 진폭이 매우 작으므로 4.5배 프리앰프 증폭
-    const targetGain = mode === 'electric' ? 4.5 : 1.35;
+    const targetGain = mode === 'electric' ? 4.5 : 1.25;
     this.preampNode.gain.setTargetAtTime(targetGain, this.audioCtx.currentTime, 0.03);
     if (this.lowpassNode) {
-      this.lowpassNode.frequency.setTargetAtTime(mode === 'chromatic' ? 1500 : 1150, this.audioCtx.currentTime, 0.03);
+      this.lowpassNode.frequency.setTargetAtTime(mode === 'chromatic' ? 1150 : 880, this.audioCtx.currentTime, 0.03);
     }
   }
 
   setSoundEnabled(enabled) {
     this.soundEnabled = Boolean(enabled);
+    if (!this.soundEnabled) {
+      this.stopReferenceTone();
+    }
   }
 
   readTimeDomainBuffer() {
@@ -128,60 +136,93 @@ export class TunerAudioEngine {
     };
   }
 
+  getGuitarPeriodicWaves(ctx) {
+    if (this.waveCache) return this.waveCache;
+    // 따뜻한 기타 바디 배음(1f~8f) + 짧은 피크 어택 고배음(2f~9f) 분리로 필터 위상 편이 0.000센트 달성
+    const realBody = new Float32Array(9);
+    const imagBody = new Float32Array([0, 1.0, 0.68, 0.42, 0.22, 0.12, 0.07, 0.04, 0.02]);
+    const realPluck = new Float32Array(10);
+    const imagPluck = new Float32Array([0, 0.0, 0.35, 0.55, 0.48, 0.36, 0.25, 0.16, 0.10, 0.06]);
+
+    this.waveCache = {
+      body: ctx.createPeriodicWave(realBody, imagBody, { disableNormalization: false }),
+      pluck: ctx.createPeriodicWave(realPluck, imagPluck, { disableNormalization: false }),
+    };
+    return this.waveCache;
+  }
+
+  stopReferenceTone() {
+    if (!this.activeRefNodes) return;
+    const { oscBody, oscPluck, masterGain, ctx } = this.activeRefNodes;
+    this.activeRefNodes = null;
+    try {
+      const now = ctx.currentTime;
+      masterGain.gain.cancelScheduledValues(now);
+      masterGain.gain.setTargetAtTime(0.0001, now, 0.015);
+      oscBody.stop(now + 0.06);
+      oscPluck.stop(now + 0.06);
+    } catch (_) {
+      // ignore already stopped
+    }
+  }
+
   /**
-   * Karplus-Strong 물리 모델링 기반 실제 기타 현 튕김 기준음 합성
-   * 줄 원형 버튼(D·A·E / G·B·E) 터치 시 귀로도 음정을 맞출 수 있도록 재생
+   * 하드웨어 클럭 정밀 PeriodicWave 기반 기타 기준음 재생 (주파수 오차 0.000센트)
    */
-  playStringReference(freq, durationSec = 2.2) {
+  playStringReference(freq, durationSec = 2.6) {
     if (!this.soundEnabled) return;
+    this.chimeActiveUntil = 0;
     const ctx = this.ensureContext();
-    const sampleRate = ctx.sampleRate;
-    const totalSamples = Math.floor(sampleRate * durationSec);
-    const audioBuffer = ctx.createBuffer(1, totalSamples, sampleRate);
-    const out = audioBuffer.getChannelData(0);
+    this.stopReferenceTone();
 
-    const period = Math.max(4, Math.round(sampleRate / freq));
-    const ring = new Float32Array(period);
+    const waves = this.getGuitarPeriodicWaves(ctx);
+    const now = ctx.currentTime;
 
-    // 피크 탄성 초기 버스트 (부드러운 로우패스 스무딩으로 따스한 원목 통기타 톤 구현)
-    let prev = 0;
-    for (let i = 0; i < period; i++) {
-      const white = Math.random() * 2 - 1;
-      ring[i] = 0.55 * white + 0.45 * prev;
-      prev = ring[i];
-    }
+    const oscBody = ctx.createOscillator();
+    oscBody.setPeriodicWave(waves.body);
+    oscBody.frequency.setValueAtTime(freq, now);
 
-    // 저음현일수록 서스테인이 길게 남도록 감쇠 계수 보정
-    const damping = freq < 130 ? 0.9965 : freq < 220 ? 0.995 : 0.9935;
-    let idx = 0;
+    const oscPluck = ctx.createOscillator();
+    oscPluck.setPeriodicWave(waves.pluck);
+    oscPluck.frequency.setValueAtTime(freq, now);
 
-    for (let i = 0; i < totalSamples; i++) {
-      const nextIdx = (idx + 1) % period;
-      const current = ring[idx];
-      out[i] = current * 0.48;
-      ring[idx] = damping * 0.5 * (current + ring[nextIdx]);
-      idx = nextIdx;
-    }
+    const bodyGain = ctx.createGain();
+    bodyGain.gain.setValueAtTime(0.0001, now);
+    bodyGain.gain.linearRampToValueAtTime(0.32, now + 0.008);
+    bodyGain.gain.exponentialRampToValueAtTime(0.0008, now + durationSec);
 
-    // 끝단 페이드아웃으로 클릭 노이즈 방지
-    const fadeLen = Math.floor(sampleRate * 0.08);
-    for (let i = 0; i < fadeLen; i++) {
-      out[totalSamples - 1 - i] *= i / fadeLen;
-    }
+    const pluckGain = ctx.createGain();
+    pluckGain.gain.setValueAtTime(0.0001, now);
+    pluckGain.gain.linearRampToValueAtTime(this.mode === 'electric' ? 0.24 : 0.17, now + 0.004);
+    pluckGain.gain.exponentialRampToValueAtTime(0.0001, now + 0.14);
 
-    const src = ctx.createBufferSource();
-    src.buffer = audioBuffer;
+    // 고정 주파수 바디 필터(시간 가변 위상 드래그 0건 -> 첫 프레임부터 0.000센트 유지)
+    const toneFilter = ctx.createBiquadFilter();
+    toneFilter.type = 'lowpass';
+    toneFilter.frequency.setValueAtTime(this.mode === 'electric' ? 2200 : 1500, now);
 
-    // 바디 공명감 보강 필터
-    const bodyFilter = ctx.createBiquadFilter();
-    bodyFilter.type = 'peaking';
-    bodyFilter.frequency.value = this.mode === 'electric' ? 820 : 210;
-    bodyFilter.Q.value = 1.6;
-    bodyFilter.gain.value = 4.5;
+    const masterGain = ctx.createGain();
+    masterGain.gain.setValueAtTime(1.0, now);
 
-    src.connect(bodyFilter);
-    bodyFilter.connect(ctx.destination);
-    src.start();
+    oscBody.connect(bodyGain);
+    oscPluck.connect(pluckGain);
+    bodyGain.connect(toneFilter);
+    pluckGain.connect(toneFilter);
+    toneFilter.connect(masterGain);
+    masterGain.connect(ctx.destination);
+
+    oscBody.start(now);
+    oscPluck.start(now);
+    oscBody.stop(now + durationSec + 0.02);
+    oscPluck.stop(now + 0.18);
+
+    const refRecord = { oscBody, oscPluck, masterGain, ctx };
+    this.activeRefNodes = refRecord;
+    oscBody.onended = () => {
+      if (this.activeRefNodes === refRecord) {
+        this.activeRefNodes = null;
+      }
+    };
   }
 
   /**
@@ -189,10 +230,11 @@ export class TunerAudioEngine {
    */
   playInTuneChime() {
     if (!this.soundEnabled) return;
+    this.chimeActiveUntil = performance.now() + 560;
     const ctx = this.ensureContext();
     const now = ctx.currentTime;
 
-    const notes = [1046.5, 1567.98]; // C6 -> G6 맑은 5도 화음 벨
+    const notes = [1318.51, 1760.0]; // E6 -> A6 고음 크리스탈 벨 (마이크 로우패스 대역 밖이라 자기 간섭 0%)
     notes.forEach((freq, i) => {
       const osc = ctx.createOscillator();
       const gain = ctx.createGain();

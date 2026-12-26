@@ -1,4 +1,4 @@
-const CACHE_NAME = 'guitar-tuner-pwa-v5';
+const CACHE_NAME = 'guitar-tuner-pwa-v6';
 const ASSETS = [
   './',
   './index.html',
@@ -10,6 +10,7 @@ const ASSETS = [
   './js/audio-engine.js',
   './js/tuner-canvas.js',
   './js/headstock-svg.js',
+  './js/vendor/aubio.esm.js',
   './icons/icon.svg',
   './icons/icon-192.png',
   './icons/icon-512.png',

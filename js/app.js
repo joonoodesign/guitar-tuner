@@ -4,7 +4,7 @@
  * - 테이블 거치 화면 꺼짐 방지(Screen Wake Lock API) 및 PWA 서비스 워커 등록
  */
 
-import { GUITAR_STRINGS, analyzeGuitarPitch, A4_FREQ } from './pitch-detector.js';
+import { GUITAR_STRINGS, analyzeGuitarPitch, ensurePitchEngine, A4_FREQ } from './pitch-detector.js';
 import { PitchStabilizer } from './pitch-stabilizer.js';
 import { TunerAudioEngine } from './audio-engine.js';
 import { TunerPitchCanvas } from './tuner-canvas.js';
@@ -58,6 +58,7 @@ const el = {
 };
 
 function init() {
+  ensurePitchEngine();
   pitchCanvas = new TunerPitchCanvas(el.canvas);
   renderCurrentStage();
   updateStringSelectionUI();
@@ -283,7 +284,7 @@ function checkInitialTutorial() {
 }
 
 function runDspTick() {
-  if (!audio.isListening) return;
+  if (!audio.isListening || audio.isChimeActive()) return;
   const now = performance.now();
   const frame = audio.readTimeDomainBuffer();
   if (!frame) return;
@@ -351,14 +352,17 @@ function handlePitchReading(reading, now) {
     el.freqDisplay.textContent = `${str.number}번줄 · ${reading.frequency.toFixed(1)} Hz`;
   }
 
-  // 연속 10프레임(약 0.35초) 정음(±1.8c) 안에 멈춰 안정될 때만 체크마크(✓) 확정, 벗어나면 즉시 해제!
+  // 정음(±3.5c) 범위 안에 머물면 부드럽게 체크마크(✓) 확정, 벗어나면 즉시 숫자로 복귀
   if (reading.inTune) {
-    state.inTuneStreakFrames = Math.min(14, state.inTuneStreakFrames + 1);
+    state.inTuneStreakFrames = Math.min(12, state.inTuneStreakFrames + 1);
+  } else if (Math.abs(reading.cents) <= 5.2) {
+    state.inTuneStreakFrames = Math.max(0, state.inTuneStreakFrames - 2);
   } else {
-    state.inTuneStreakFrames = 0; // 정음 범위를 벗어나는 즉시 실시간 숫자로 복귀 (OK 고착 방지!)
+    state.inTuneStreakFrames = 0;
+    state.lockedForCurrentPluck = false;
   }
 
-  const isLockedNow = reading.inTune && state.inTuneStreakFrames >= 10;
+  const isLockedNow = reading.inTune && (state.inTuneStreakFrames >= 6 || state.lockedForCurrentPluck);
 
   if (isLockedNow && (!state.lockedForCurrentPluck || currentKey !== state.lastLockedKey || now - state.lastLockedAt > 2400)) {
     state.lockedForCurrentPluck = true;
@@ -391,7 +395,7 @@ function handlePitchReading(reading, now) {
 function registerServiceWorker() {
   if ('serviceWorker' in navigator && location.protocol.startsWith('http')) {
     navigator.serviceWorker
-      .register('./sw.js?v=5')
+      .register('./sw.js?v=6')
       .then((reg) => reg.update().catch(() => {}))
       .catch(() => {});
   }
