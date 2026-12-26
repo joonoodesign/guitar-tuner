@@ -1,232 +1,252 @@
 /**
- * 심플하고 정직한 바늘 안정화 모듈 (v6 — 과잉 5겹 보정 완전 제거)
- * - 3점 중앙값(1프레임 스파이크 제거) + 단일 로그 주파수 지수평활(EMA)만 사용
- * - 자석 스냅·표시 홀드·온셋 차단 없이 페그를 돌리는 그대로 -3 -> -2 -> -1 -> 0 -> +1 실시간 반영
+ * 센트(cents) 도메인 One-Euro Filter 기반 경량 실시간 피치 안정화 모듈 (v8)
+ * - Casiez et al. (CHI 2012) One-Euro Filter 단일 적용:
+ *   · 정지 상태(변화율≈0) -> 컷오프가 낮아져(minCutoff) 잔떨림을 단단히 고정
+ *   · 페그 회전(변화율↑) -> 컷오프가 즉시 상승(beta)해 지연 없이 1:1 실시간 추종
+ * - 기존의 5겹 지연·3프레임 차단벽·강제 옥타브 왜곡 전면 제거
  */
 
 import {
   GUITAR_STRINGS,
-  NOTE_NAMES_SHARP,
-  A4_FREQ,
+  IN_TUNE_CENTS,
   centsBetween,
+  frequencyToChromatic,
   findNearestGuitarString,
   getCoachingText,
-} from './pitch-detector.js?v=20261226_7';
+} from './pitch-detector.js?v=20261226_8';
 
-export const ENTER_IN_TUNE_CENTS = 3.5;
-export const EXIT_IN_TUNE_CENTS = 5.0;
+class OneEuroFilter {
+  constructor(minCutoff = 1.4, beta = 0.08, dCutoff = 1.0) {
+    this.minCutoff = minCutoff;
+    this.beta = beta;
+    this.dCutoff = dCutoff;
+    this.xPrev = null;
+    this.dxPrev = 0;
+    this.tPrev = null;
+  }
+
+  reset() {
+    this.xPrev = null;
+    this.dxPrev = 0;
+    this.tPrev = null;
+  }
+
+  alpha(cutoff, dt) {
+    const tau = 1.0 / (2 * Math.PI * cutoff);
+    return 1.0 / (1.0 + tau / dt);
+  }
+
+  filter(x, timestampMs) {
+    if (this.xPrev === null || this.tPrev === null) {
+      this.xPrev = x;
+      this.dxPrev = 0;
+      this.tPrev = timestampMs;
+      return x;
+    }
+
+    const dt = Math.max(0.005, Math.min(0.25, (timestampMs - this.tPrev) / 1000));
+    this.tPrev = timestampMs;
+
+    const dx = (x - this.xPrev) / dt;
+    const aD = this.alpha(this.dCutoff, dt);
+    const dxHat = aD * dx + (1 - aD) * this.dxPrev;
+    this.dxPrev = dxHat;
+
+    const cutoff = this.minCutoff + this.beta * Math.abs(dxHat);
+    const aX = this.alpha(cutoff, dt);
+    const xHat = aX * x + (1 - aX) * this.xPrev;
+    this.xPrev = xHat;
+    return xHat;
+  }
+}
 
 export class PitchStabilizer {
   constructor() {
+    this.centsFilter = new OneEuroFilter(1.4, 0.08, 1.0);
     this.reset();
   }
 
   reset() {
-    this.activeStringNumber = 6;
-    this.activeMidi = -1;
-    this.recentFreqs = [];
-    this.smoothedFreq = 0;
-    this.prevRms = 0;
-    this.pendingSwitchFreqs = [];
-    this.inTuneState = false;
+    this.activeStringNum = null;
+    this.activeChromaticMidi = null;
+    this.pendingStringNum = null;
+    this.pendingStringCount = 0;
     this.lastValidTime = 0;
-  }
-
-  setManualString(stringNumber) {
-    if (this.activeStringNumber !== stringNumber) {
-      this.activeStringNumber = stringNumber;
-      this.clearPitchWindow();
-    }
+    this.isInTuneState = false;
+    this.lastSmoothedCents = null;
+    this.pendingJumpCents = null;
+    this.centsFilter.reset();
   }
 
   clearPitchWindow() {
-    this.recentFreqs = [];
-    this.smoothedFreq = 0;
-    this.prevRms = 0;
-    this.pendingSwitchFreqs = [];
-    this.inTuneState = false;
+    this.pendingStringNum = null;
+    this.pendingStringCount = 0;
+    this.isInTuneState = false;
+    this.lastSmoothedCents = null;
+    this.pendingJumpCents = null;
+    this.centsFilter.reset();
   }
 
-  process(rawReading, now = performance.now(), config = {}) {
-    const { mode = 'acoustic', autoString = true, lockedStringNumber = 6 } = config;
+  setManualString(stringNumber) {
+    this.activeStringNum = stringNumber;
+    this.clearPitchWindow();
+  }
 
-    if (!rawReading || !rawReading.detected) {
-      if (this.lastValidTime > 0 && now - this.lastValidTime > 420) {
+  process(raw, now = performance.now(), options = {}) {
+    const {
+      mode = 'acoustic',
+      autoString = true,
+      lockedStringNumber = 6,
+      inTuneEnter = IN_TUNE_CENTS,
+      inTuneExit = 5.0,
+    } = options;
+
+    if (!raw || !raw.detected) {
+      if (this.lastValidTime > 0 && now - this.lastValidTime > 360) {
         this.clearPitchWindow();
+        if (autoString) {
+          this.activeStringNum = null;
+          this.activeChromaticMidi = null;
+        }
       }
-      this.prevRms = rawReading ? rawReading.rms : 0;
-      return { detected: false, rms: this.prevRms };
+      return { detected: false, rms: raw ? raw.rms : 0 };
     }
 
-    const silenceReset = this.lastValidTime > 0 && now - this.lastValidTime > 450;
-    if (silenceReset) {
-      this.clearPitchWindow();
-    }
-
-    const isFreshPluck =
-      silenceReset ||
-      this.smoothedFreq === 0 ||
-      (this.prevRms > 0.0015 && rawReading.rms > this.prevRms * 1.65);
-
-    this.prevRms = rawReading.rms;
+    const isFreshPluck = this.lastValidTime === 0 || (now - this.lastValidTime) > 360;
     this.lastValidTime = now;
 
-    let freq = rawReading.frequency;
-
-    // 이미 울리고 있는 같은 줄의 감쇠 후반부에 2배음(옥타브 위)이나 1/2 서브옥타브가 튄 경우 현재 추적 현 기준으로 연속 유지
-    if (!isFreshPluck && this.smoothedFreq > 0) {
-      if (Math.abs(centsBetween(freq * 0.5, this.smoothedFreq)) <= 45) {
-        freq = freq * 0.5;
-      } else if (this.smoothedFreq > 220 && Math.abs(centsBetween(freq * 2.0, this.smoothedFreq)) <= 45) {
-        freq = freq * 2.0;
+    if (isFreshPluck) {
+      this.clearPitchWindow();
+      if (autoString) {
+        this.activeStringNum = null;
+        this.activeChromaticMidi = null;
       }
     }
 
-    // 다른 줄 전환 vs 페그 조작 중 1~2프레임 잡음 튀는 현상 분리
-    if (this.smoothedFreq > 0 && Math.abs(centsBetween(freq, this.smoothedFreq)) > 140) {
-      const prevCand = this.pendingSwitchFreqs[this.pendingSwitchFreqs.length - 1];
-      if (!prevCand || Math.abs(centsBetween(freq, prevCand)) <= 45) {
-        this.pendingSwitchFreqs.push(freq);
-      } else {
-        this.pendingSwitchFreqs = [freq];
-      }
-      // 새로 강하게 튕긴 줄은 2프레임(70ms), 울림 중 전환은 3프레임(105ms) 일관성 확인 후 전환하여 페그 마찰음 튐 완전 차단
-      const needed = isFreshPluck ? 2 : 3;
-      if (this.pendingSwitchFreqs.length < needed) {
-        return this.buildCurrentOutput(rawReading, mode, autoString, lockedStringNumber);
-      }
-      const switchedFreq = this.pendingSwitchFreqs[this.pendingSwitchFreqs.length - 1];
-      this.recentFreqs = [...this.pendingSwitchFreqs];
-      this.smoothedFreq = switchedFreq;
-      this.pendingSwitchFreqs = [];
-      this.inTuneState = false;
-    } else {
-      this.pendingSwitchFreqs = [];
-      this.recentFreqs.push(freq);
-      if (this.recentFreqs.length > 3) {
-        this.recentFreqs.shift();
-      }
-
-      let targetFreq = freq;
-      let isMonotonicTurn = false;
-      if (this.recentFreqs.length === 3) {
-        const [f0, f1, f2] = this.recentFreqs;
-        if ((f0 < f1 && f1 < f2) || (f0 > f1 && f1 > f2)) {
-          // 한 방향으로 페그를 감거나 푸는 중일 때는 중앙값 지연을 없애 손끝을 즉시 따라감
-          isMonotonicTurn = true;
-          targetFreq = 0.35 * f1 + 0.65 * f2;
-        } else {
-          const sorted = [f0, f1, f2].sort((a, b) => a - b);
-          targetFreq = sorted[1];
-        }
-      } else if (this.recentFreqs.length === 2) {
-        const d = Math.abs(centsBetween(this.recentFreqs[1], this.recentFreqs[0]));
-        targetFreq = d > 20
-          ? Math.min(this.recentFreqs[0], this.recentFreqs[1])
-          : 0.5 * (this.recentFreqs[0] + this.recentFreqs[1]);
-      }
-
-      if (this.smoothedFreq === 0) {
-        this.smoothedFreq = targetFreq;
-      } else {
-        const diffCents = centsBetween(targetFreq, this.smoothedFreq);
-        const alpha = isMonotonicTurn
-          ? 0.72
-          : Math.min(0.68, 0.24 + Math.abs(diffCents) * 0.042);
-        this.smoothedFreq = this.smoothedFreq * Math.pow(2, (diffCents * alpha) / 1200);
-      }
-    }
-
-    return this.buildCurrentOutput(rawReading, mode, autoString, lockedStringNumber);
-  }
-
-  buildCurrentOutput(rawReading, mode, autoString, lockedStringNumber) {
+    // 1) 크로매틱 모드
     if (mode === 'chromatic') {
-      const midiFloat = 69 + 12 * Math.log2(this.smoothedFreq / A4_FREQ);
-      const nearestMidi = Math.round(midiFloat);
-      if (this.activeMidi === -1 || Math.abs(midiFloat - this.activeMidi) > 0.58) {
-        this.activeMidi = nearestMidi;
-        this.inTuneState = false;
+      const chr = frequencyToChromatic(raw.frequency);
+      if (this.activeChromaticMidi !== chr.midi) {
+        this.activeChromaticMidi = chr.midi;
+        this.centsFilter.reset();
+        this.isInTuneState = false;
       }
-      const targetFreq = A4_FREQ * Math.pow(2, (this.activeMidi - 69) / 12);
-      const noteIndex = ((this.activeMidi % 12) + 12) % 12;
-      const octave = Math.floor(this.activeMidi / 12) - 1;
-      const smoothedCents = centsBetween(this.smoothedFreq, targetFreq);
-      const ui = this.computeUI(smoothedCents);
-
-      return {
-        ...rawReading,
-        detected: true,
-        frequency: this.smoothedFreq,
-        cents: smoothedCents,
-        rawSmoothedCents: smoothedCents,
-        displayValue: ui.displayValue,
-        inTune: ui.inTune,
-        direction: ui.direction,
-        coachingText: ui.coachingText,
-        chromatic: {
-          noteName: NOTE_NAMES_SHARP[noteIndex],
-          noteIndex,
-          octave,
-          midi: this.activeMidi,
-          targetFreq,
-          cents: smoothedCents,
-        },
-      };
+      const smoothedCents = this.centsFilter.filter(chr.cents, now);
+      this.lastSmoothedCents = smoothedCents;
+      return this.buildOutput({
+        mode,
+        targetFreq: chr.targetFreq,
+        smoothedCents,
+        confidence: raw.confidence,
+        rms: raw.rms,
+        chromatic: chr,
+        stringInfo: null,
+        inTuneEnter,
+        inTuneExit,
+      });
     }
 
-    let targetStringObj;
+    // 2) 기타 6현 모드 (자동/수동)
+    let targetString = null;
     if (!autoString) {
-      this.activeStringNumber = lockedStringNumber;
-      targetStringObj = GUITAR_STRINGS.find((s) => s.number === lockedStringNumber) || GUITAR_STRINGS[0];
-    } else {
-      const nearest = findNearestGuitarString(this.smoothedFreq);
-      if (nearest.number !== this.activeStringNumber) {
-        const curStr = GUITAR_STRINGS.find((s) => s.number === this.activeStringNumber) || nearest;
-        const distCur = Math.abs(centsBetween(this.smoothedFreq, curStr.freq));
-        const distNew = Math.abs(centsBetween(this.smoothedFreq, nearest.freq));
-        if (distNew + 35 < distCur) {
-          this.activeStringNumber = nearest.number;
-          this.inTuneState = false;
-        }
+      if (this.activeStringNum !== lockedStringNumber) {
+        this.activeStringNum = lockedStringNumber;
+        this.clearPitchWindow();
       }
-      targetStringObj = GUITAR_STRINGS.find((s) => s.number === this.activeStringNumber) || nearest;
+      targetString = GUITAR_STRINGS.find((s) => s.number === lockedStringNumber) || GUITAR_STRINGS[0];
+    } else {
+      const nearest = findNearestGuitarString(raw.frequency);
+      if (this.activeStringNum === null) {
+        this.activeStringNum = nearest.number;
+        this.pendingStringNum = null;
+        this.pendingStringCount = 0;
+      } else if (nearest.number !== this.activeStringNum) {
+        // 울림 도중 일시 간섭(1~2프레임)만 거르고, 3프레임 연속 일치 시 즉시 새 줄 전환 (Worklet 10.6ms 기준 ~32ms)
+        if (this.pendingStringNum === nearest.number) {
+          this.pendingStringCount++;
+        } else {
+          this.pendingStringNum = nearest.number;
+          this.pendingStringCount = 1;
+        }
+        if (this.pendingStringCount >= 3) {
+          this.activeStringNum = nearest.number;
+          this.pendingStringNum = null;
+          this.pendingStringCount = 0;
+          this.centsFilter.reset();
+          this.isInTuneState = false;
+        }
+      } else {
+        this.pendingStringNum = null;
+        this.pendingStringCount = 0;
+      }
+      targetString = GUITAR_STRINGS.find((s) => s.number === this.activeStringNum) || nearest;
     }
 
-    const smoothedCents = centsBetween(this.smoothedFreq, targetStringObj.freq);
-    const ui = this.computeUI(smoothedCents);
+    const rawCents = centsBetween(raw.frequency, targetString.freq);
 
-    return {
-      ...rawReading,
-      detected: true,
-      stringInfo: targetStringObj,
-      frequency: this.smoothedFreq,
-      cents: smoothedCents,
-      rawSmoothedCents: smoothedCents,
-      displayValue: ui.displayValue,
-      inTune: ui.inTune,
-      direction: ui.direction,
-      coachingText: ui.coachingText,
-    };
+    // 1프레임 피크 어택 스파이크 검증기:
+    // - 단일 프레임 ±28c 초과 점프는 1프레임만 보류해 피크 스파이크 차단
+    // - 바로 다음 프레임(10.6ms 후)에도 같은 큰 이동이 유지되면 즉시 필터 리셋 후 점프 (절대 기어가지 않음)
+    let inputCents = rawCents;
+    if (!isFreshPluck && this.lastSmoothedCents !== null && Math.abs(rawCents - this.lastSmoothedCents) > 28) {
+      if (this.pendingJumpCents !== null && Math.abs(rawCents - this.pendingJumpCents) < 20) {
+        this.centsFilter.reset();
+        this.pendingJumpCents = null;
+        inputCents = rawCents;
+      } else {
+        this.pendingJumpCents = rawCents;
+        inputCents = this.lastSmoothedCents;
+      }
+    } else {
+      this.pendingJumpCents = null;
+    }
+
+    const smoothedCents = this.centsFilter.filter(inputCents, now);
+    this.lastSmoothedCents = smoothedCents;
+
+    return this.buildOutput({
+      mode,
+      targetFreq: targetString.freq,
+      smoothedCents,
+      confidence: raw.confidence,
+      rms: raw.rms,
+      chromatic: null,
+      stringInfo: targetString,
+      inTuneEnter,
+      inTuneExit,
+    });
   }
 
-  computeUI(smoothedCents) {
-    const absCents = Math.abs(smoothedCents);
-    if (!this.inTuneState && absCents <= ENTER_IN_TUNE_CENTS) {
-      this.inTuneState = true;
-    } else if (this.inTuneState && absCents > EXIT_IN_TUNE_CENTS) {
-      this.inTuneState = false;
+  buildOutput({ mode, targetFreq, smoothedCents, confidence, rms, chromatic, stringInfo, inTuneEnter, inTuneExit }) {
+    const absC = Math.abs(smoothedCents);
+    if (this.isInTuneState) {
+      if (absC > inTuneExit) this.isInTuneState = false;
+    } else if (absC <= inTuneEnter) {
+      this.isInTuneState = true;
     }
 
+    const inTune = this.isInTuneState;
+    const direction = inTune ? 'ok' : smoothedCents < 0 ? 'up' : 'down';
     const rounded = Math.round(smoothedCents);
     const displayValue = Object.is(rounded, -0) ? 0 : rounded;
-    const direction = this.inTuneState ? 'ok' : smoothedCents < 0 ? 'up' : 'down';
+    const smoothedFreq = targetFreq * Math.pow(2, smoothedCents / 1200);
 
     return {
-      inTune: this.inTuneState,
+      detected: true,
+      mode,
+      frequency: smoothedFreq,
+      confidence,
+      rms,
+      cents: smoothedCents,
+      rawSmoothedCents: smoothedCents,
       displayValue,
+      inTune,
       direction,
       coachingText: getCoachingText(direction, smoothedCents),
+      stringInfo,
+      chromatic: chromatic
+        ? { ...chromatic, cents: smoothedCents }
+        : null,
     };
   }
 }

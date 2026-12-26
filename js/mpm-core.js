@@ -1,0 +1,281 @@
+/**
+ * 순수 JS O(N log N) MPM (McLeod Pitch Method) 피치 검출 코어 (v8)
+ * - Philip McLeod "A Smarter Way to Find Pitch" (NSDF + 첫 핵심 피크 선택 + 포물선 보간)
+ * - 제로 의존성 순수 ES 모듈: AudioWorklet 오디오 스레드 & 메인 스레드 양쪽에서 동일 실행
+ * - 진폭 불변(Amplitude-Invariant) NSDF 기반으로 억지 과증폭 없이 1~6현 및 저음량 감쇠 정밀 검출
+ */
+
+const fftPlanCache = new Map();
+
+function getFftPlan(size) {
+  let plan = fftPlanCache.get(size);
+  if (plan) return plan;
+
+  const half = size >> 1;
+  const cos = new Float32Array(half);
+  const sin = new Float32Array(half);
+  for (let i = 0; i < half; i++) {
+    const angle = (-2 * Math.PI * i) / size;
+    cos[i] = Math.cos(angle);
+    sin[i] = Math.sin(angle);
+  }
+
+  const bitRev = new Uint32Array(size);
+  let bits = 0;
+  for (let t = size; t > 1; t >>= 1) bits++;
+  for (let i = 0; i < size; i++) {
+    let r = 0;
+    let x = i;
+    for (let b = 0; b < bits; b++) {
+      r = (r << 1) | (x & 1);
+      x >>= 1;
+    }
+    bitRev[i] = r;
+  }
+
+  plan = {
+    size,
+    cos,
+    sin,
+    bitRev,
+    re: new Float32Array(size),
+    im: new Float32Array(size),
+  };
+  fftPlanCache.set(size, plan);
+  return plan;
+}
+
+function fftInPlace(re, im, plan, inverse) {
+  const n = plan.size;
+  const bitRev = plan.bitRev;
+  const cos = plan.cos;
+  const sin = plan.sin;
+
+  for (let i = 0; i < n; i++) {
+    const j = bitRev[i];
+    if (i < j) {
+      const tr = re[i];
+      re[i] = re[j];
+      re[j] = tr;
+      const ti = im[i];
+      im[i] = im[j];
+      im[j] = ti;
+    }
+  }
+
+  for (let len = 2; len <= n; len <<= 1) {
+    const half = len >> 1;
+    const step = n / len;
+    for (let i = 0; i < n; i += len) {
+      for (let j = 0; j < half; j++) {
+        const idx = j * step;
+        const wr = cos[idx];
+        const wi = inverse ? -sin[idx] : sin[idx];
+        const uRe = re[i + j];
+        const uIm = im[i + j];
+        const vRe = re[i + j + half] * wr - im[i + j + half] * wi;
+        const vIm = re[i + j + half] * wi + im[i + j + half] * wr;
+        re[i + j] = uRe + vRe;
+        im[i + j] = uIm + vIm;
+        re[i + j + half] = uRe - vRe;
+        im[i + j + half] = uIm - vIm;
+      }
+    }
+  }
+
+  if (inverse) {
+    const invN = 1 / n;
+    for (let i = 0; i < n; i++) {
+      re[i] *= invN;
+    }
+  }
+}
+
+let nsdfCache = null;
+const peakTausBuf = new Int32Array(512);
+const peakValsBuf = new Float32Array(512);
+
+/**
+ * MPM 피치 검출 실행 (2048 또는 4096 등 2의 거듭제곱 버퍼)
+ * @param {Float32Array} buffer
+ * @param {number} sampleRate
+ * @param {object} options
+ * @returns {{ detected: boolean, frequency: number, clarity: number, rms: number }}
+ */
+export function detectPitchMPM(buffer, sampleRate, options = {}) {
+  const {
+    minFreq = 58.0,
+    maxFreq = 1100.0,
+    rmsGate = 0.00045,
+    minClarity = 0.84,
+    lowVolumeRms = 0.0025,
+    lowVolumeMinClarity = 0.90,
+    peakThresholdRatio = 0.93,
+  } = options;
+
+  const n = buffer.length;
+  let sumSq = 0;
+  let mean = 0;
+  for (let i = 0; i < n; i++) {
+    mean += buffer[i];
+  }
+  mean /= n;
+
+  for (let i = 0; i < n; i++) {
+    const v = buffer[i] - mean;
+    sumSq += v * v;
+  }
+
+  const rms = Math.sqrt(sumSq / n);
+  if (rms < rmsGate || !Number.isFinite(rms)) {
+    return { detected: false, frequency: 0, clarity: 0, rms: 0 };
+  }
+
+  // 2*N zero-padded FFT로 선형 자기상관 r[tau] O(N log N) 정확 계산
+  let fftSize = 1;
+  while (fftSize < n * 2) fftSize <<= 1;
+  const plan = getFftPlan(fftSize);
+  const re = plan.re;
+  const im = plan.im;
+
+  for (let i = 0; i < n; i++) {
+    re[i] = buffer[i] - mean;
+    im[i] = 0;
+  }
+  for (let i = n; i < fftSize; i++) {
+    re[i] = 0;
+    im[i] = 0;
+  }
+
+  fftInPlace(re, im, plan, false);
+  for (let i = 0; i < fftSize; i++) {
+    re[i] = re[i] * re[i] + im[i] * im[i];
+    im[i] = 0;
+  }
+  fftInPlace(re, im, plan, true);
+
+  // NSDF[tau] = 2 * r[tau] / m[tau] (진폭 불변, [-1, 1] 범위)
+  if (!nsdfCache || nsdfCache.length < n) {
+    nsdfCache = new Float32Array(n);
+  }
+  const nsdf = nsdfCache;
+
+  const maxTau = Math.min(n - 32, Math.ceil(sampleRate / minFreq));
+  const minTau = Math.max(8, Math.floor(sampleRate / maxFreq));
+
+  let m = 2 * sumSq;
+  const minEnergy = Math.max(1e-12, sumSq * 1e-4);
+  nsdf[0] = 1.0;
+  for (let tau = 1; tau <= maxTau; tau++) {
+    const a = buffer[n - tau] - mean;
+    const b = buffer[tau - 1] - mean;
+    m -= a * a + b * b;
+    if (m > minEnergy) {
+      const val = (2 * re[tau]) / m;
+      nsdf[tau] = val > 1 ? 1 : val < -1 ? -1 : val;
+    } else {
+      nsdf[tau] = 0;
+    }
+  }
+
+  // 첫 번째 양->음 zero-crossing 이후부터 양수 구간별 최대 피크(key maximum) 수집 (GC 0건)
+  let tau = 1;
+  while (tau < maxTau && nsdf[tau] > 0) {
+    tau++;
+  }
+
+  let maxPeakVal = -1;
+  let peakCount = 0;
+
+  while (tau < maxTau) {
+    // 음수 구간 스킵
+    while (tau < maxTau && nsdf[tau] <= 0) {
+      tau++;
+    }
+    if (tau >= maxTau) break;
+
+    let bestTau = tau;
+    let bestVal = nsdf[tau];
+    while (tau < maxTau && nsdf[tau] > 0) {
+      if (nsdf[tau] > bestVal) {
+        bestVal = nsdf[tau];
+        bestTau = tau;
+      }
+      tau++;
+    }
+
+    if (bestTau >= minTau && bestTau <= maxTau - 1 && peakCount < peakTausBuf.length) {
+      peakTausBuf[peakCount] = bestTau;
+      peakValsBuf[peakCount] = bestVal;
+      peakCount++;
+      if (bestVal > maxPeakVal) {
+        maxPeakVal = bestVal;
+      }
+    }
+  }
+
+  if (peakCount === 0 || maxPeakVal <= 0) {
+    return { detected: false, frequency: 0, clarity: 0, rms };
+  }
+
+  // MPM 핵심 규칙: 전체 최대 피크의 peakThresholdRatio(0.93) 이상인 첫 피크 선택
+  const peakCutoff = maxPeakVal * peakThresholdRatio;
+  let chosenIdx = -1;
+  for (let i = 0; i < peakCount; i++) {
+    if (peakValsBuf[i] >= peakCutoff) {
+      chosenIdx = i;
+      break;
+    }
+  }
+
+  // 기음 물리 보정: 2배음이 압도적인 저음현 감쇠에서 반주기(tau)는 기음 역위상으로 NSDF가 깎이고,
+  // 온주기(2*tau)는 기음 동위상으로 보강되어 NSDF가 유의미하게(+0.012 이상) 더 큼 -> 온주기 채택
+  if (chosenIdx >= 0) {
+    const baseTau = peakTausBuf[chosenIdx];
+    const baseVal = peakValsBuf[chosenIdx];
+    for (let j = chosenIdx + 1; j < peakCount; j++) {
+      const ratio = peakTausBuf[j] / baseTau;
+      if (ratio >= 1.92 && ratio <= 2.08 && peakValsBuf[j] > baseVal + 0.012) {
+        chosenIdx = j;
+        break;
+      }
+    }
+  }
+
+  const chosenTau = chosenIdx >= 0 ? peakTausBuf[chosenIdx] : -1;
+
+  if (chosenTau < 1 || chosenTau >= maxTau) {
+    return { detected: false, frequency: 0, clarity: 0, rms };
+  }
+
+  // 3점 포물선 보간(Parabolic Interpolation)으로 서브샘플 정밀도 확보
+  const y0 = nsdf[chosenTau - 1];
+  const y1 = nsdf[chosenTau];
+  const y2 = nsdf[chosenTau + 1];
+  const denom = 2 * (y0 - 2 * y1 + y2);
+  let refinedTau = chosenTau;
+  let clarity = y1;
+
+  if (Math.abs(denom) > 1e-12) {
+    const delta = (y0 - y2) / denom;
+    if (Math.abs(delta) < 1.0) {
+      refinedTau = chosenTau + delta;
+      clarity = y1 - 0.25 * (y0 - y2) * delta;
+    }
+  }
+
+  clarity = Math.max(0, Math.min(1, clarity));
+
+  // ★ 모든 음량에서 clarity 게이트 무조건 적용 (절대 바이패스 없음!)
+  const requiredClarity = rms < lowVolumeRms ? Math.max(minClarity, lowVolumeMinClarity) : minClarity;
+  if (clarity < requiredClarity) {
+    return { detected: false, frequency: 0, clarity, rms };
+  }
+
+  const frequency = sampleRate / refinedTau;
+  if (frequency < minFreq || frequency > maxFreq) {
+    return { detected: false, frequency: 0, clarity, rms };
+  }
+
+  return { detected: true, frequency, clarity, rms };
+}

@@ -1,16 +1,17 @@
-const CACHE_NAME = 'guitar-tuner-pwa-v7';
+const CACHE_NAME = 'guitar-tuner-pwa-v8';
 const ASSETS = [
   './',
   './index.html',
   './manifest.json',
   './css/style.css',
   './js/app.js',
+  './js/mpm-core.js',
+  './js/pitch-worklet.js',
   './js/pitch-detector.js',
   './js/pitch-stabilizer.js',
   './js/audio-engine.js',
   './js/tuner-canvas.js',
   './js/headstock-svg.js',
-  './js/vendor/aubio.esm.js',
   './icons/icon.svg',
   './icons/icon-192.png',
   './icons/icon-512.png',
@@ -30,9 +31,11 @@ self.addEventListener('activate', (event) => {
   );
 });
 
-// 네트워크 우선(HTTP 디스크 캐시 우회) + 오프라인 캐시 폴백
+// 네트워크 우선(HTTP 디스크 캐시 우회) + 오프라인 캐시 폴백 (same-origin만 캐싱)
 self.addEventListener('fetch', (event) => {
   if (event.request.method !== 'GET') return;
+  const url = new URL(event.request.url);
+  if (url.origin !== self.location.origin) return;
   event.respondWith(
     fetch(event.request, { cache: 'no-cache' })
       .then((networkRes) => {

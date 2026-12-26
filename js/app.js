@@ -1,23 +1,32 @@
 /**
- * 휴대폰 기타 튜너 메인 앱 컨트롤러
- * - 자동/수동 줄 추적, 연속 안정 정음 판정(Lock), '띵!' 효과음 & 진동
- * - 테이블 거치 화면 꺼짐 방지(Screen Wake Lock API) 및 PWA 서비스 워커 등록
+ * 휴대폰 기타 튜너 메인 앱 컨트롤러 (v8)
+ * - AudioWorklet(10.6ms 슬라이딩 MPM) + 센트 도메인 One-Euro Filter 직결
+ * - 시간 기반 정음 확정(180ms 안정 유지 시 체크마크 + '띵!' + 진동)
+ * - 서비스 워커 업데이트 시 자동 리로드(controllerchange)로 모바일 구버전 고착 차단
  */
 
-import { GUITAR_STRINGS, analyzeGuitarPitch, ensurePitchEngine, A4_FREQ } from './pitch-detector.js?v=20261226_7';
-import { PitchStabilizer } from './pitch-stabilizer.js?v=20261226_7';
-import { TunerAudioEngine } from './audio-engine.js?v=20261226_7';
-import { TunerPitchCanvas } from './tuner-canvas.js?v=20261226_7';
-import { renderHeadstockSVG, renderChromaticWheelHTML } from './headstock-svg.js?v=20261226_7';
+import {
+  GUITAR_STRINGS,
+  analyzeGuitarPitch,
+  formatPitchReading,
+  ensurePitchEngine,
+  A4_FREQ,
+} from './pitch-detector.js?v=20261226_8';
+import { PitchStabilizer } from './pitch-stabilizer.js?v=20261226_8';
+import { TunerAudioEngine } from './audio-engine.js?v=20261226_8';
+import { TunerPitchCanvas } from './tuner-canvas.js?v=20261226_8';
+import { renderHeadstockSVG, renderChromaticWheelHTML } from './headstock-svg.js?v=20261226_8';
+
+const APP_VERSION = 'v8';
 
 const state = {
-  mode: 'acoustic',      // 'acoustic' | 'electric' | 'chromatic'
+  mode: 'acoustic',
   autoString: true,
-  selectedString: 6,     // 기본 6번줄 E2
+  selectedString: 6,
   soundEnabled: true,
   vibrateEnabled: true,
   tunedStrings: new Set(),
-  inTuneStreakFrames: 0,
+  inTuneSince: 0,
   lockedForCurrentPluck: false,
   lastLockedKey: '',
   lastLockedAt: 0,
@@ -29,7 +38,6 @@ const audio = new TunerAudioEngine();
 const stabilizer = new PitchStabilizer();
 let pitchCanvas = null;
 
-// DOM 참조
 const el = {
   micBadge: document.getElementById('micBadge'),
   tuningSubLabel: document.getElementById('tuningSubLabel'),
@@ -66,8 +74,8 @@ function init() {
   checkInitialTutorial();
   tryAutoStartIfPermitted();
   registerServiceWorker();
-  // 화면 렌더링(rAF)과 분리된 35ms 고정 주기로 오디오 DSP 판정 구동
-  setInterval(runDspTick, 35);
+  // AudioWorklet 미지원 브라우저 전용 폴백 타이머 (Worklet 활성 시 즉시 리턴)
+  setInterval(runFallbackDspTick, 25);
   requestAnimationFrame(renderLoop);
 }
 
@@ -76,7 +84,7 @@ function renderCurrentStage() {
     el.guitarStage.classList.add('is-hidden');
     el.chromaticStage.classList.remove('is-hidden');
     el.autoSwitchWrap.classList.add('is-hidden');
-    el.tuningSubLabel.textContent = '크로매틱 12반음 · A4 440Hz';
+    el.tuningSubLabel.textContent = `크로매틱 12반음 · A4 440Hz · ${APP_VERSION}`;
     el.noteMain.textContent = 'A';
     el.noteSup.textContent = '4';
     el.targetNoteDisplay.classList.remove('is-tuned');
@@ -88,8 +96,8 @@ function renderCurrentStage() {
     el.autoSwitchWrap.classList.remove('is-hidden');
     el.tuningSubLabel.textContent =
       state.mode === 'electric'
-        ? '일렉 6현 표준 · 언플러그드 고감도 · v7'
-        : '기타 6현 표준 · EADGBE · v7';
+        ? `일렉 6현 표준 · 언플러그드 고감도 · ${APP_VERSION}`
+        : `기타 6현 표준 · EADGBE · ${APP_VERSION}`;
     el.headstockArt.innerHTML = renderHeadstockSVG(state.mode);
     updateStringSelectionUI();
   }
@@ -99,7 +107,6 @@ function bindChromaticButtons() {
   el.chromaticStage.querySelectorAll('.chromatic-note-btn').forEach((btn) => {
     btn.addEventListener('click', () => {
       const idx = Number(btn.dataset.noteIndex);
-      // C4(MIDI 60) ~ B4(MIDI 71) 기준음 재생
       const midi = 60 + idx;
       const freq = A4_FREQ * Math.pow(2, (midi - 69) / 12);
       audio.playStringReference(freq, 1.8);
@@ -134,7 +141,7 @@ function updateStringSelectionUI(activeLocking = false) {
 
 async function activateMicrophone() {
   try {
-    await audio.startMicrophone();
+    await audio.startMicrophone(handleWorkletPitch);
     el.btnStartMic.classList.add('is-hidden');
     el.micBadge.textContent = 'LIVE';
     el.micBadge.classList.add('is-live');
@@ -170,35 +177,33 @@ async function requestWakeLock() {
       });
     }
   } catch (_) {
-    // 저전력 모드 등 예외 무시
+    // ignore
   }
 }
 
 function bindEvents() {
   el.btnStartMic.addEventListener('click', () => activateMicrophone());
 
-  // 화면 어디든 첫 터치 시 오디오 컨텍스트 잠금 해제
   document.body.addEventListener('pointerdown', () => {
     if (audio.isListening) {
       audio.ensureContext();
     }
   }, { passive: true });
 
-  // 자동(AUTO) 스위치
   el.chkAuto.addEventListener('change', () => {
     state.autoString = el.chkAuto.checked;
-    state.inTuneStreakFrames = 0;
+    state.inTuneSince = 0;
     stabilizer.clearPitchWindow();
   });
 
-  // 6개 줄 원형 버튼 (D·A·E / G·B·E): 터치 시 수동 선택 + 실제 기타 기준음 재생
   el.stringBtns.forEach((btn) => {
     btn.addEventListener('click', () => {
       const num = Number(btn.dataset.string);
       state.selectedString = num;
       state.autoString = false;
       el.chkAuto.checked = false;
-      state.inTuneStreakFrames = 0;
+      state.inTuneSince = 0;
+      state.lockedForCurrentPluck = false;
       stabilizer.setManualString(num);
       updateStringSelectionUI(false);
 
@@ -213,7 +218,6 @@ function bindEvents() {
     });
   });
 
-  // 모드 전환 (통기타 / 일렉기타 / 크로매틱)
   el.modeTabs.forEach((tab) => {
     tab.addEventListener('click', () => {
       const nextMode = tab.dataset.mode;
@@ -221,13 +225,13 @@ function bindEvents() {
       state.mode = nextMode;
       audio.setMode(nextMode);
       el.modeTabs.forEach((t) => t.classList.toggle('is-active', t === tab));
-      state.inTuneStreakFrames = 0;
+      state.inTuneSince = 0;
+      state.lockedForCurrentPluck = false;
       stabilizer.reset();
       renderCurrentStage();
     });
   });
 
-  // 사운드 & 진동 토글
   el.btnSound.addEventListener('click', () => {
     state.soundEnabled = !state.soundEnabled;
     audio.setSoundEnabled(state.soundEnabled);
@@ -242,14 +246,12 @@ function bindEvents() {
     }
   });
 
-  // 6줄 완료 초기화
   el.btnResetTuned.addEventListener('click', () => {
     state.tunedStrings.clear();
     el.completeToast.classList.add('is-hidden');
     updateStringSelectionUI(false);
   });
 
-  // 가이드 모달
   el.btnGuide.addEventListener('click', () => el.guideModal.classList.remove('is-hidden'));
   el.btnCloseGuide.addEventListener('click', () => closeGuide());
   el.btnConfirmGuide.addEventListener('click', () => {
@@ -259,6 +261,7 @@ function bindEvents() {
 
   document.addEventListener('visibilitychange', () => {
     if (document.visibilityState === 'visible' && audio.isListening) {
+      audio.ensureContext();
       requestWakeLock();
     }
   });
@@ -283,21 +286,39 @@ function checkInitialTutorial() {
   }
 }
 
-function runDspTick() {
+function handleWorkletPitch(rawPitch) {
   if (!audio.isListening) return;
   const now = performance.now();
+  // 완료 차임벨('띵!') 재생 직후 260ms 역유입 구간은 기존 상태 유지
+  if (audio.isChimeActive(now)) return;
+
+  const opts = {
+    mode: state.mode,
+    autoString: state.autoString,
+    lockedStringNumber: state.selectedString,
+  };
+  const formatted = formatPitchReading(rawPitch, opts);
+  const reading = stabilizer.process(formatted, now, opts);
+  handlePitchReading(reading, now);
+  if (document.hidden) {
+    pitchCanvas.render(now);
+  }
+}
+
+function runFallbackDspTick() {
+  if (!audio.isListening || audio.useWorklet) return;
+  const now = performance.now();
+  if (audio.isChimeActive(now)) return;
+
   const frame = audio.readTimeDomainBuffer();
   if (!frame) return;
-  const rawReading = analyzeGuitarPitch(frame.buffer, frame.sampleRate, {
+  const opts = {
     mode: state.mode,
     autoString: state.autoString,
     lockedStringNumber: state.selectedString,
-  });
-  const reading = stabilizer.process(rawReading, now, {
-    mode: state.mode,
-    autoString: state.autoString,
-    lockedStringNumber: state.selectedString,
-  });
+  };
+  const rawReading = analyzeGuitarPitch(frame.buffer, frame.sampleRate, opts);
+  const reading = stabilizer.process(rawReading, now, opts);
   handlePitchReading(reading, now);
   if (document.hidden) {
     pitchCanvas.render(now);
@@ -311,12 +332,11 @@ function renderLoop(now) {
 
 function handlePitchReading(reading, now) {
   if (!reading.detected) {
-    state.inTuneStreakFrames = Math.max(0, state.inTuneStreakFrames - 1);
-    if (state.inTuneStreakFrames === 0) {
+    if (state.lastDetectedAt > 0 && now - state.lastDetectedAt > 450) {
+      state.inTuneSince = 0;
       state.lockedForCurrentPluck = false;
     }
-    // 1.1초 이상 소리가 멈추면 하단 주파수 문구도 굳어있지 않고 깔끔히 대기 안내로 복귀
-    if (state.lastDetectedAt > 0 && now - state.lastDetectedAt > 1100) {
+    if (state.lastDetectedAt > 0 && now - state.lastDetectedAt > 650) {
       state.lastDetectedAt = 0;
       el.freqDisplay.textContent = '줄을 튕겨 주세요';
       el.targetNoteDisplay.classList.remove('is-tuned');
@@ -346,23 +366,24 @@ function handlePitchReading(reading, now) {
     currentKey = str.id;
     if (state.autoString && state.selectedString !== str.number) {
       state.selectedString = str.number;
-      state.inTuneStreakFrames = 0;
+      state.inTuneSince = 0;
       state.lockedForCurrentPluck = false;
     }
     el.freqDisplay.textContent = `${str.number}번줄 · ${reading.frequency.toFixed(1)} Hz`;
   }
 
-  // 정음(±3.5c) 범위 안에 머물면 부드럽게 체크마크(✓) 확정, 벗어나면 즉시 숫자로 복귀
+  // 시간 기반 정음 확정: ±3.5c 안에 180ms 이상 머물면 체크(✓) 확정, 벗어나면 즉시 숫자로 복귀
   if (reading.inTune) {
-    state.inTuneStreakFrames = Math.min(12, state.inTuneStreakFrames + 1);
-  } else if (Math.abs(reading.cents) <= 5.2) {
-    state.inTuneStreakFrames = Math.max(0, state.inTuneStreakFrames - 2);
+    if (state.inTuneSince === 0) {
+      state.inTuneSince = now;
+    }
   } else {
-    state.inTuneStreakFrames = 0;
+    state.inTuneSince = 0;
     state.lockedForCurrentPluck = false;
   }
 
-  const isLockedNow = reading.inTune && (state.inTuneStreakFrames >= 6 || state.lockedForCurrentPluck);
+  const heldMs = state.inTuneSince > 0 ? now - state.inTuneSince : 0;
+  const isLockedNow = reading.inTune && (heldMs >= 180 || state.lockedForCurrentPluck);
 
   if (isLockedNow && (!state.lockedForCurrentPluck || currentKey !== state.lastLockedKey || now - state.lastLockedAt > 2400)) {
     state.lockedForCurrentPluck = true;
@@ -394,8 +415,15 @@ function handlePitchReading(reading, now) {
 
 function registerServiceWorker() {
   if ('serviceWorker' in navigator && location.protocol.startsWith('http')) {
+    const hadController = Boolean(navigator.serviceWorker.controller);
+    let refreshing = false;
+    navigator.serviceWorker.addEventListener('controllerchange', () => {
+      if (!hadController || refreshing) return;
+      refreshing = true;
+      window.location.reload();
+    });
     navigator.serviceWorker
-      .register('./sw.js?v=7')
+      .register('./sw.js?v=8')
       .then((reg) => reg.update().catch(() => {}))
       .catch(() => {});
   }

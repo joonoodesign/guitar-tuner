@@ -1,11 +1,11 @@
 /**
- * 오픈소스 aubio (C/WebAssembly) 기반 기타 피치 검출 모듈 (v6)
- * - 전 세계 오디오 분석 표준 C 라이브러리 aubio(js/vendor/aubio.esm.js) 사용
- * - yinfft(청각 스펙트럼 가중치 기반 옥타브·노이즈 면역) + yinfast(0.000센트 서브샘플 정밀도) 결합
- * - 억지 커스텀 배음 치환 패치 없이 실제 기타 1~6현 및 기준음을 정확히 검출
+ * MPM 기반 기타 피치 분석 & 음정 매핑 모듈 (v8)
+ * - 순수 JS O(N log N) MPM 코어(js/mpm-core.js) 래핑
+ * - AudioWorklet 측정 결과를 바로 음정/줄 정보로 변환하는 formatPitchReading 제공
+ * - 기존 회귀 테스트 호환(ensurePitchEngine, detectPitchYIN, analyzeGuitarPitch) 유지
  */
 
-import aubio from './vendor/aubio.esm.js';
+import { detectPitchMPM } from './mpm-core.js?v=20261226_8';
 
 export const A4_FREQ = 440.0;
 
@@ -22,42 +22,11 @@ export const GUITAR_STRINGS = [
 
 export const IN_TUNE_CENTS = 3.5;
 
-let aubioModule = null;
-let aubioInitPromise = null;
-const detectorCache = new Map();
-let normBufferCache = null;
-
 /**
- * 앱 시작 시 aubio WebAssembly 엔진을 미리 초기화
+ * 순수 JS MPM 엔진은 별도 WASM 로딩이 필요 없어 즉시 준비 완료
  */
 export async function ensurePitchEngine() {
-  if (aubioModule) return aubioModule;
-  if (!aubioInitPromise) {
-    aubioInitPromise = aubio().then((mod) => {
-      aubioModule = mod;
-      return mod;
-    });
-  }
-  return aubioInitPromise;
-}
-
-function getDetectors(bufferLength, sampleRate) {
-  if (!aubioModule) return null;
-  const sr = Math.round(sampleRate);
-  const key = `${bufferLength}_${sr}`;
-  let pair = detectorCache.get(key);
-  if (!pair) {
-    const yinfft = new aubioModule.Pitch('yinfft', bufferLength, bufferLength, sr);
-    yinfft.setSilence(-62);
-
-    const yinfast = new aubioModule.Pitch('yinfast', bufferLength, bufferLength, sr);
-    yinfast.setSilence(-62);
-    yinfast.setTolerance(0.18);
-
-    pair = { yinfft, yinfast };
-    detectorCache.set(key, pair);
-  }
-  return pair;
+  return true;
 }
 
 export function calculateRMS(buffer) {
@@ -73,87 +42,31 @@ export function centsBetween(freq, targetFreq) {
   return 1200 * Math.log2(freq / targetFreq);
 }
 
-/**
- * 오픈소스 aubio C/WASM 피치 검출 (기존 호출 호환을 위해 detectPitchYIN 별칭 함께 제공)
- */
-export function detectPitchAubio(buffer, sampleRate, options = {}) {
+export function detectPitchYIN(buffer, sampleRate, options = {}) {
   const {
     minFreq = 58.0,
     maxFreq = 1100.0,
-    rmsGate = 0.00020,
-    minConfidence = 0.60,
+    rmsGate = 0.00045,
+    minConfidence = 0.84,
   } = options;
 
-  const rms = calculateRMS(buffer);
-  if (rms < rmsGate) {
-    return { detected: false, frequency: 0, confidence: 0, rms };
-  }
+  const res = detectPitchMPM(buffer, sampleRate, {
+    minFreq,
+    maxFreq,
+    rmsGate,
+    minClarity: minConfidence,
+    lowVolumeRms: 0.0025,
+    lowVolumeMinClarity: Math.max(minConfidence, 0.90),
+    peakThresholdRatio: 0.93,
+  });
 
-  const detectors = getDetectors(buffer.length, sampleRate);
-  if (!detectors) {
-    ensurePitchEngine();
-    return { detected: false, frequency: 0, confidence: 0, rms };
-  }
-
-  // 감쇠 후반부(0.4~2.5초 페그 조절 구간) 및 1번줄(높은 E) 저음량 신호도 일정한 레벨(RMS 0.08)로 정규화하여 aubio에 전달
-  if (!normBufferCache || normBufferCache.length !== buffer.length) {
-    normBufferCache = new Float32Array(buffer.length);
-  }
-  const scale = Math.min(400, 0.08 / rms);
-  for (let i = 0; i < buffer.length; i++) {
-    normBufferCache[i] = buffer[i] * scale;
-  }
-
-  // 1) yinfft: 청각 스펙트럼 가중치 기반 기본음 검출 (비주기 실내소음/백색소음은 정규화 후에도 정확히 0 반환)
-  const fCoarse = detectors.yinfft.do(normBufferCache);
-  if (fCoarse <= 0) {
-    return { detected: false, frequency: 0, confidence: 0, rms };
-  }
-
-  // 2) yinfast: 0.000센트 단위 정밀 서브샘플 주기 및 주기 명확도(Confidence) 실측
-  const fFine = detectors.yinfast.do(normBufferCache);
-  const fineConf = detectors.yinfast.getConfidence();
-
-  // 아주 작은 소리(rms < 0.0012)일 때는 주기 명확도(>=0.70)를 요구하여 증폭된 배경 히스 노이즈 완전 차단
-  const requiredConf = rms < 0.0012 ? Math.max(minConfidence, 0.70) : minConfidence;
-  if (fineConf < requiredConf && rms < 0.0030) {
-    return { detected: false, frequency: 0, confidence: fineConf, rms };
-  }
-
-  let freq = fCoarse;
-  let confidence = Math.max(fineConf, 0.80);
-
-  if (fFine > 0 && fineConf >= 0.58) {
-    if (Math.abs(centsBetween(fFine, fCoarse)) <= 65) {
-      // 두 엔진이 동일 기본음을 가리킬 때 yinfast의 0.000c 서브샘플 주파수 채택
-      freq = fFine;
-      confidence = Math.max(fineConf, 0.82);
-    } else if (
-      Math.abs(centsBetween(fFine * 0.5, fCoarse)) <= 65 &&
-      (fineConf >= 0.94 || (fCoarse < 130 && fineConf >= 0.78))
-    ) {
-      // 기본파 감쇠 후 2배음이 우세할 때 yinfft가 확정한 기본음 옥타브로 정밀 반주기 환산
-      freq = fFine * 0.5;
-      confidence = Math.max(fineConf, 0.85);
-    } else if (
-      fCoarse < 240 &&
-      Math.abs(centsBetween(fFine, fCoarse * 0.5)) <= 55 &&
-      fineConf >= 0.88
-    ) {
-      // 저음현(E2/A2) 극후반 감쇠에서만 고신뢰(>=0.88) yinfast 기본음 허용 (1번줄 E4 330Hz -> D3 165Hz 오판 원천 차단!)
-      freq = fFine;
-      confidence = fineConf;
-    }
-  }
-
-  if (freq < minFreq || freq > maxFreq) {
-    return { detected: false, frequency: 0, confidence, rms };
-  }
-
-  return { detected: true, frequency: freq, confidence, rms };
+  return {
+    detected: res.detected,
+    frequency: res.frequency,
+    confidence: res.clarity,
+    rms: res.rms,
+  };
 }
-
-export const detectPitchYIN = detectPitchAubio;
 
 export function frequencyToChromatic(freq, a4 = A4_FREQ) {
   const midiFloat = 69 + 12 * Math.log2(freq / a4);
@@ -187,7 +100,10 @@ export function findNearestGuitarString(freq) {
   return best;
 }
 
-export function analyzeGuitarPitch(buffer, sampleRate, config = {}) {
+/**
+ * AudioWorklet 또는 직접 버퍼 분석에서 나온 원시 피치 측정값을 UI/안정화용 표준 객체로 변환
+ */
+export function formatPitchReading(pitch, config = {}) {
   const {
     mode = 'acoustic',
     autoString = true,
@@ -195,15 +111,8 @@ export function analyzeGuitarPitch(buffer, sampleRate, config = {}) {
     inTuneCents = IN_TUNE_CENTS,
   } = config;
 
-  const rmsGate = mode === 'electric' ? 0.00012 : 0.00020;
-  const pitch = detectPitchAubio(buffer, sampleRate, {
-    rmsGate,
-    minFreq: 58,
-    maxFreq: mode === 'chromatic' ? 1100 : 750,
-  });
-
-  if (!pitch.detected) {
-    return { detected: false, rms: pitch.rms };
+  if (!pitch || !pitch.detected) {
+    return { detected: false, rms: pitch ? pitch.rms : 0 };
   }
 
   if (mode === 'chromatic') {
@@ -250,6 +159,23 @@ export function analyzeGuitarPitch(buffer, sampleRate, config = {}) {
     stringInfo,
     chromatic: null,
   };
+}
+
+export function analyzeGuitarPitch(buffer, sampleRate, config = {}) {
+  const {
+    mode = 'acoustic',
+    inTuneCents = IN_TUNE_CENTS,
+  } = config;
+
+  const rmsGate = mode === 'electric' ? 0.00025 : 0.00045;
+  const pitch = detectPitchYIN(buffer, sampleRate, {
+    rmsGate,
+    minFreq: mode === 'chromatic' ? 58 : 68,
+    maxFreq: mode === 'chromatic' ? 1100 : 750,
+    minConfidence: 0.84,
+  });
+
+  return formatPitchReading(pitch, { ...config, inTuneCents });
 }
 
 export function getCoachingText(direction, cents) {

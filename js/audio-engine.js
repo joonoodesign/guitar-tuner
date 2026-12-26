@@ -1,8 +1,9 @@
 /**
- * Web Audio 마이크 입력 & 0.00센트 정밀 기타 기준음(PeriodicWave) 합성 엔진 (v6)
- * - 스마트폰 OS 자동 노이즈 억제 해제(서스테인 끊김 방지)
- * - 기존 Karplus-Strong 정수 주기 반올림(+3센트 오차) 폐기 -> 하드웨어 클럭 PeriodicWave 배음 오실레이터(0.000센트 정음)
- * - 줄 버튼 연속 터치 시 이전 기준음을 즉시 정리해 화음 간섭 원천 차단
+ * Web Audio 마이크 입력 (AudioWorklet + 2048 슬라이딩 링버퍼) & 0.000센트 정밀 기준음 엔진 (v8)
+ * - 스마트폰 OS 전처리(AEC/NS/AGC) 강제 OFF -> 서스테인 끊김 방지
+ * - 65Hz 하이패스(50/60Hz 전원 험 차단) + 1600Hz 1단 로우패스 + 안전한 프리앰프(1.5x/3.5x)
+ * - 전용 AudioWorklet 오디오 스레드에서 매 512샘플(10.6ms)마다 MPM 검출 (미지원 시 AnalyserNode 자동 폴백)
+ * - 정음 완료 차임벨 재생 직후 260ms 역유입 보호(isChimeActive) 복원
  */
 
 export class TunerAudioEngine {
@@ -11,33 +12,48 @@ export class TunerAudioEngine {
     this.mediaStream = null;
     this.sourceNode = null;
     this.highpassNode = null;
+    this.humNotchNode = null;
     this.lowpassNode = null;
-    this.lowpassNode2 = null;
     this.preampNode = null;
     this.analyserNode = null;
+    this.workletNode = null;
+    this.silentGainNode = null;
     this.timeBuffer = null;
     this.isListening = false;
+    this.useWorklet = false;
     this.mode = 'acoustic';
     this.soundEnabled = true;
     this.activeRefNodes = null;
     this.waveCache = null;
+    this.chimeMuteUntil = 0;
+    this.onPitchCallback = null;
+    this.workletLoaded = false;
   }
 
-  ensureContext() {
+  async ensureContext() {
     if (!this.audioCtx) {
       const AudioContextClass = window.AudioContext || window.webkitAudioContext;
       this.audioCtx = new AudioContextClass();
       this.waveCache = null;
+      this.workletLoaded = false;
     }
-    if (this.audioCtx.state === 'suspended') {
-      this.audioCtx.resume();
+    if (this.audioCtx.state !== 'running') {
+      try {
+        await this.audioCtx.resume();
+      } catch (_) {
+        // 사용자 제스처 전 자동 호출 시 예외 무시
+      }
     }
     return this.audioCtx;
   }
 
-  async startMicrophone() {
+  async startMicrophone(onPitch = null) {
+    if (onPitch) {
+      this.onPitchCallback = onPitch;
+    }
+
     if (this.isListening && this.mediaStream) {
-      this.ensureContext();
+      await this.ensureContext();
       return true;
     }
 
@@ -45,7 +61,7 @@ export class TunerAudioEngine {
       throw new Error('이 브라우저는 마이크 입력을 지원하지 않습니다. HTTPS 주소로 접속해 주세요.');
     }
 
-    const ctx = this.ensureContext();
+    const ctx = await this.ensureContext();
 
     this.mediaStream = await navigator.mediaDevices.getUserMedia({
       audio: {
@@ -57,36 +73,79 @@ export class TunerAudioEngine {
       video: false,
     });
 
+    // iOS Safari는 권한 팝업 종료 직후 AudioContext가 interrupted/suspended 될 수 있어 즉시 재개
+    await this.ensureContext();
+
     this.sourceNode = ctx.createMediaStreamSource(this.mediaStream);
 
-    // 40Hz 미만 초저역 진동 제거 + 1500Hz 2단 로우패스(1번줄 E4의 1~4배음 330~1320Hz 온전 보존, 2kHz+ 차임벨 차단)
+    // 68Hz 하이패스 + 60Hz 노치 필터: 6번줄 E2(82.4Hz)와 온음 내림(D2 73.4Hz)은 보존하면서 60Hz 전원 험과 진동 차단
     this.highpassNode = ctx.createBiquadFilter();
     this.highpassNode.type = 'highpass';
-    this.highpassNode.frequency.value = 40;
+    this.highpassNode.frequency.value = 68;
 
-    const lpFreq = this.mode === 'chromatic' ? 1850 : 1500;
+    this.humNotchNode = ctx.createBiquadFilter();
+    this.humNotchNode.type = 'notch';
+    this.humNotchNode.frequency.value = 60;
+    this.humNotchNode.Q.value = 5.0;
+
+    // 단일 1600Hz 로우패스: 1번줄 E4(329.6Hz)의 1~4배음 온전 보존 + 초고역 노이즈 감쇠 (위상 왜곡 최소화)
+    const lpFreq = this.mode === 'chromatic' ? 2000 : 1600;
     this.lowpassNode = ctx.createBiquadFilter();
     this.lowpassNode.type = 'lowpass';
     this.lowpassNode.frequency.value = lpFreq;
-
-    this.lowpassNode2 = ctx.createBiquadFilter();
-    this.lowpassNode2.type = 'lowpass';
-    this.lowpassNode2.frequency.value = lpFreq;
 
     this.preampNode = ctx.createGain();
     this.updateModePreamp(this.mode);
 
     this.analyserNode = ctx.createAnalyser();
-    this.analyserNode.fftSize = 4096;
+    this.analyserNode.fftSize = 2048;
     this.analyserNode.smoothingTimeConstant = 0.0;
 
     this.sourceNode.connect(this.highpassNode);
-    this.highpassNode.connect(this.lowpassNode);
-    this.lowpassNode.connect(this.lowpassNode2);
-    this.lowpassNode2.connect(this.preampNode);
+    this.highpassNode.connect(this.humNotchNode);
+    this.humNotchNode.connect(this.lowpassNode);
+    this.lowpassNode.connect(this.preampNode);
     this.preampNode.connect(this.analyserNode);
 
     this.timeBuffer = new Float32Array(this.analyserNode.fftSize);
+
+    // 전용 AudioWorklet 연결 (실패 시 자동으로 AnalyserNode 폴백)
+    this.useWorklet = false;
+    if (ctx.audioWorklet && typeof AudioWorkletNode !== 'undefined') {
+      try {
+        if (!this.workletLoaded) {
+          await ctx.audioWorklet.addModule('./js/pitch-worklet.js?v=20261226_8');
+          this.workletLoaded = true;
+        }
+        this.workletNode = new AudioWorkletNode(ctx, 'guitar-pitch-processor', {
+          numberOfInputs: 1,
+          numberOfOutputs: 1,
+          channelCount: 1,
+          processorOptions: {
+            windowSize: 2048,
+            hopSize: 512,
+            mode: this.mode,
+          },
+        });
+        this.workletNode.port.onmessage = (event) => {
+          if (this.onPitchCallback && event.data) {
+            this.onPitchCallback(event.data);
+          }
+        };
+        // 오디오 그래프 활성 유지를 위해 무음 게인(0.0)을 거쳐 destination 연결 (하울링 0%)
+        this.silentGainNode = ctx.createGain();
+        this.silentGainNode.gain.value = 0.0;
+
+        this.preampNode.connect(this.workletNode);
+        this.workletNode.connect(this.silentGainNode);
+        this.silentGainNode.connect(ctx.destination);
+        this.useWorklet = true;
+      } catch (err) {
+        console.warn('AudioWorklet 초기화 실패 -> AnalyserNode 폴백 사용:', err);
+        this.useWorklet = false;
+      }
+    }
+
     this.isListening = true;
     return true;
   }
@@ -96,6 +155,23 @@ export class TunerAudioEngine {
       this.mediaStream.getTracks().forEach((track) => track.stop());
       this.mediaStream = null;
     }
+    if (this.workletNode) {
+      try {
+        this.workletNode.port.onmessage = null;
+        this.workletNode.disconnect();
+      } catch (_) {
+        // ignore
+      }
+      this.workletNode = null;
+    }
+    if (this.silentGainNode) {
+      try {
+        this.silentGainNode.disconnect();
+      } catch (_) {
+        // ignore
+      }
+      this.silentGainNode = null;
+    }
     if (this.sourceNode) {
       try {
         this.sourceNode.disconnect();
@@ -104,25 +180,26 @@ export class TunerAudioEngine {
       }
       this.sourceNode = null;
     }
+    this.useWorklet = false;
     this.isListening = false;
   }
 
   setMode(mode) {
     this.mode = mode;
     this.updateModePreamp(mode);
+    if (this.workletNode) {
+      this.workletNode.port.postMessage({ type: 'setMode', mode });
+    }
   }
 
   updateModePreamp(mode) {
     if (!this.preampNode || !this.audioCtx) return;
-    // 스마트폰 Raw 마이크(autoGainControl:false) 저출력 보상을 위해 통기타 3.5배, 일렉 생소리 7.5배 증폭
-    const targetGain = mode === 'electric' ? 7.5 : 3.5;
+    // MPM NSDF는 진폭 불변이므로 과증폭 금지: 통기타 1.5x, 일렉 언플러그드 3.5x의 안전한 게인만 적용
+    const targetGain = mode === 'electric' ? 3.5 : 1.5;
     this.preampNode.gain.setTargetAtTime(targetGain, this.audioCtx.currentTime, 0.03);
-    const lpFreq = mode === 'chromatic' ? 1850 : 1500;
+    const lpFreq = mode === 'chromatic' ? 2000 : 1600;
     if (this.lowpassNode) {
       this.lowpassNode.frequency.setTargetAtTime(lpFreq, this.audioCtx.currentTime, 0.03);
-    }
-    if (this.lowpassNode2) {
-      this.lowpassNode2.frequency.setTargetAtTime(lpFreq, this.audioCtx.currentTime, 0.03);
     }
   }
 
@@ -131,6 +208,10 @@ export class TunerAudioEngine {
     if (!this.soundEnabled) {
       this.stopReferenceTone();
     }
+  }
+
+  isChimeActive(now = performance.now()) {
+    return now < this.chimeMuteUntil;
   }
 
   readTimeDomainBuffer() {
@@ -146,7 +227,6 @@ export class TunerAudioEngine {
 
   getGuitarPeriodicWaves(ctx) {
     if (this.waveCache) return this.waveCache;
-    // 따뜻한 기타 바디 배음(1f~8f) + 짧은 피크 어택 고배음(2f~9f) 분리로 필터 위상 편이 0.000센트 달성
     const realBody = new Float32Array(9);
     const imagBody = new Float32Array([0, 1.0, 0.68, 0.42, 0.22, 0.12, 0.07, 0.04, 0.02]);
     const realPluck = new Float32Array(10);
@@ -177,9 +257,9 @@ export class TunerAudioEngine {
   /**
    * 하드웨어 클럭 정밀 PeriodicWave 기반 기타 기준음 재생 (주파수 오차 0.000센트)
    */
-  playStringReference(freq, durationSec = 2.6) {
+  async playStringReference(freq, durationSec = 2.6) {
     if (!this.soundEnabled) return;
-    const ctx = this.ensureContext();
+    const ctx = await this.ensureContext();
     this.stopReferenceTone();
 
     const waves = this.getGuitarPeriodicWaves(ctx);
@@ -203,7 +283,6 @@ export class TunerAudioEngine {
     pluckGain.gain.linearRampToValueAtTime(this.mode === 'electric' ? 0.24 : 0.17, now + 0.004);
     pluckGain.gain.exponentialRampToValueAtTime(0.0001, now + 0.14);
 
-    // 고정 주파수 바디 필터(시간 가변 위상 드래그 0건 -> 첫 프레임부터 0.000센트 유지)
     const toneFilter = ctx.createBiquadFilter();
     toneFilter.type = 'lowpass';
     toneFilter.frequency.setValueAtTime(this.mode === 'electric' ? 2200 : 1500, now);
@@ -233,14 +312,15 @@ export class TunerAudioEngine {
   }
 
   /**
-   * 정음 도달 시 GuitarTuna 스타일 맑은 '띵!' 크리스탈 완료 효과음
+   * 정음 도달 시 GuitarTuna 스타일 맑은 '띵!' 크리스탈 완료 효과음 + 260ms 역유입 보호
    */
-  playInTuneChime() {
+  async playInTuneChime() {
     if (!this.soundEnabled) return;
-    const ctx = this.ensureContext();
+    const ctx = await this.ensureContext();
     const now = ctx.currentTime;
+    this.chimeMuteUntil = performance.now() + 260;
 
-    const notes = [2093.0, 2637.02]; // C7 -> E7 초고역 벨 (1500Hz 2단 로우패스 밖 + 무중단 실시간 추적 유지)
+    const notes = [2093.0, 2637.02]; // C7 -> E7
     notes.forEach((freq, i) => {
       const osc = ctx.createOscillator();
       const gain = ctx.createGain();
@@ -249,12 +329,12 @@ export class TunerAudioEngine {
 
       gain.gain.setValueAtTime(0.0001, now + i * 0.045);
       gain.gain.exponentialRampToValueAtTime(i === 0 ? 0.11 : 0.08, now + i * 0.045 + 0.015);
-      gain.gain.exponentialRampToValueAtTime(0.0001, now + i * 0.045 + 0.45);
+      gain.gain.exponentialRampToValueAtTime(0.0001, now + i * 0.045 + 0.42);
 
       osc.connect(gain);
       gain.connect(ctx.destination);
       osc.start(now + i * 0.045);
-      osc.stop(now + i * 0.045 + 0.55);
+      osc.stop(now + i * 0.045 + 0.5);
     });
   }
 }
