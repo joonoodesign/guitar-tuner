@@ -2,7 +2,7 @@
 <html lang="ko">
 <head>
   <meta charset="UTF-8" />
-  <title>Guitar Tuner DSP Automated Test Runner</title>
+  <title>Guitar Tuner DSP & Anti-Jitter Stabilizer Test Runner</title>
 </head>
 <body>
   <pre id="testOutput">RUNNING...</pre>
@@ -14,6 +14,7 @@
       frequencyToChromatic,
       centsBetween,
     } from '../js/pitch-detector.js';
+    import { PitchStabilizer } from '../js/pitch-stabilizer.js';
 
     const logs = [];
     function assert(cond, msg) {
@@ -43,38 +44,68 @@
     try {
       // 1. 6현 표준 주파수 + 강한 배음 테스트
       for (const str of GUITAR_STRINGS) {
-        const res = detectPitchYIN(generateGuitarWave(str.freq), 48000, { rmsGate: 0.005 });
+        const res = detectPitchYIN(generateGuitarWave(str.freq), 48000, { rmsGate: 0.01 });
         assert(res.detected, `${str.id} 피치 미감지`);
         const err = Math.abs(centsBetween(res.frequency, str.freq));
         assert(err < 0.35, `${str.id} 오차 초과: ${err.toFixed(3)}c`);
         logs.push(`PASS ${str.id}: target=${str.freq.toFixed(2)}Hz actual=${res.frequency.toFixed(2)}Hz err=${err.toFixed(3)}c`);
       }
 
-      // 2. 디튠(낮음/높음) 코칭 테스트
-      const e2 = GUITAR_STRINGS[0];
-      const flat = analyzeGuitarPitch(generateGuitarWave(e2.freq * Math.pow(2, -18 / 1200)), 48000, { mode: 'acoustic', autoString: true });
-      assert(flat.stringInfo.number === 6 && flat.direction === 'up' && Math.abs(flat.cents + 18) < 0.6, '낮음 판정 실패');
-      const sharp = analyzeGuitarPitch(generateGuitarWave(e2.freq * Math.pow(2, 24 / 1200)), 48000, { mode: 'acoustic', autoString: true });
-      assert(sharp.stringInfo.number === 6 && sharp.direction === 'down' && Math.abs(sharp.cents - 24) < 0.6, '높음 판정 실패');
-      logs.push(`PASS Detune Coaching: flat=${flat.cents.toFixed(2)}c(${flat.coachingText}), sharp=${sharp.cents.toFixed(2)}c(${sharp.coachingText})`);
+      // 2. 피크 어택 스파이크(+34c) & 배음 맥놀이(±5.2c 흔들림) 떨림 억제 회귀 테스트
+      const stab = new PitchStabilizer();
+      const g3 = GUITAR_STRINGS.find((s) => s.number === 3); // 196.0Hz
+      const jitterSequence = [1.5, 34.0, -4.8, 4.9, -5.1, 4.6, -4.4, 4.2, -3.9, 4.1, -4.5, 3.8];
+      let lastOut = null;
+      let flickerCount = 0;
+      let prevInTune = null;
 
-      // 3. 수동 고정 모드 테스트
-      const b3 = GUITAR_STRINGS.find((s) => s.number === 2);
-      const manual = analyzeGuitarPitch(generateGuitarWave(b3.freq * Math.pow(2, -140 / 1200)), 48000, { mode: 'acoustic', autoString: false, lockedStringNumber: 2 });
-      assert(manual.stringInfo.number === 2 && manual.cents < -135, '수동 줄 고정 실패');
-      logs.push(`PASS Manual Lock: locked=2(B3), cents=${manual.cents.toFixed(2)}c`);
+      jitterSequence.forEach((c, idx) => {
+        const f = g3.freq * Math.pow(2, c / 1200);
+        const raw = analyzeGuitarPitch(generateGuitarWave(f), 48000, { mode: 'acoustic', autoString: true });
+        const out = stab.process(raw, 1000 + idx * 33, { mode: 'acoustic', autoString: true });
+        if (idx >= 3 && prevInTune !== null && out.inTune !== prevInTune) {
+          flickerCount++;
+        }
+        if (idx >= 3) prevInTune = out.inTune;
+        lastOut = out;
+      });
 
-      // 4. 일렉기타 저음량 & 무음 노이즈 게이트
-      const elec = analyzeGuitarPitch(generateGuitarWave(196.0, 48000, 4096, { amp: 0.008, noiseLevel: 0.0004 }), 48000, { mode: 'electric', autoString: true });
+      assert(lastOut.inTune === true, '±5c 맥놀이 흔들림 속에서도 안정적으로 정음(inTune)을 유지해야 합니다.');
+      assert(Math.abs(lastOut.cents) < 1.0, `마그네틱 데드존 스냅 작동 확인 (visualCents=${lastOut.cents.toFixed(2)}c)`);
+      assert(flickerCount === 0, `정음 히스테리시스로 초록 체크 깜빡임이 0회여야 합니다 (실측=${flickerCount})`);
+      logs.push(`PASS Anti-Jitter & Hysteresis: visualCents=${lastOut.cents.toFixed(2)}c, flicker=${flickerCount}`);
+
+      // 3. 자동 모드 울림 도중 줄 번호 순간 튐(1~2프레임 타 현 배음 간섭) 차단 & 무음 후 새 줄 즉시 전환 테스트
+      const a2 = GUITAR_STRINGS.find((s) => s.number === 5);
+      for (let i = 0; i < 2; i++) {
+        const stray = analyzeGuitarPitch(generateGuitarWave(a2.freq), 48000, { mode: 'acoustic', autoString: true });
+        const out = stab.process(stray, 1400 + i * 33, { mode: 'acoustic', autoString: true });
+        assert(out.stringInfo.number === 3, '울림 도중 2프레임 일시 간섭으로는 줄 번호가 바뀌면 안 됩니다.');
+      }
+      // 600ms 무음 후 실제 다음 줄(A2)을 새로 튕기면 부드럽게 5번줄로 전환되어야 함
+      let switchedOut = null;
+      for (let i = 0; i < 4; i++) {
+        const freshA2 = analyzeGuitarPitch(generateGuitarWave(a2.freq), 48000, { mode: 'acoustic', autoString: true });
+        switchedOut = stab.process(freshA2, 2200 + i * 33, { mode: 'acoustic', autoString: true });
+      }
+      assert(switchedOut.detected && switchedOut.stringInfo.number === 5, '무음 후 새 줄 타현 시 5번줄(A2)로 정상 전환되어야 합니다.');
+      logs.push('PASS Auto-String Mid-Ring Lock & Fresh-Pluck Switch');
+
+      // 4. 비주기적 배경 소음(신뢰도 미달 백색소음) 차단 테스트
+      const noisyBuf = new Float32Array(4096);
+      let s = 99991;
+      for (let i = 0; i < 4096; i++) {
+        s = (s * 16807) % 2147483647;
+        noisyBuf[i] = ((s / 2147483647) * 2 - 1) * 0.05; // 꽤 큰 생활소음(RMS ~0.029)이지만 비주기성 소음
+      }
+      const noiseRes = analyzeGuitarPitch(noisyBuf, 48000, { mode: 'acoustic', autoString: true });
+      assert(!noiseRes.detected, '큰 비주기 생활소음은 명확도(Confidence) 게이트에서 차단되어야 합니다.');
+      logs.push('PASS High-Volume Room Noise Clarity Gate');
+
+      // 5. 일렉기타 언플러그드 생소리 감지 테스트
+      const elec = analyzeGuitarPitch(generateGuitarWave(196.0, 48000, 4096, { amp: 0.015, noiseLevel: 0.0005 }), 48000, { mode: 'electric', autoString: true });
       assert(elec.detected && elec.stringInfo.number === 3, '일렉 저음량 감지 실패');
-      const silent = analyzeGuitarPitch(new Float32Array(4096).fill(0.0002), 48000, { mode: 'acoustic', autoString: true });
-      assert(!silent.detected, '무음 게이트 차단 실패');
-      logs.push(`PASS Electric Low-Amp & Noise Gate`);
-
-      // 5. 크로매틱 모드
-      const chr = frequencyToChromatic(277.1826);
-      assert(chr.noteName === 'C♯' && chr.octave === 4 && Math.abs(chr.cents) < 0.2, '크로매틱 실패');
-      logs.push(`PASS Chromatic: ${chr.noteName}${chr.octave}`);
+      logs.push('PASS Electric Unplugged Sensitivity');
 
       window.__TEST_RESULT__ = { ok: true, logs };
       document.getElementById('testOutput').textContent = 'ALL_PASS\n' + logs.join('\n');

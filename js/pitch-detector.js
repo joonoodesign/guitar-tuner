@@ -21,7 +21,7 @@ export const GUITAR_STRINGS = [
   { id: 'E4', number: 1, label: 'E', displayNote: 'E', displaySub: '4', freq: 329.6276, midi: 64, side: 'right', row: 2 },
 ];
 
-export const IN_TUNE_CENTS = 2.8;
+export const IN_TUNE_CENTS = 4.5;
 
 export function calculateRMS(buffer) {
   let sum = 0;
@@ -43,9 +43,9 @@ export function detectPitchYIN(buffer, sampleRate, options = {}) {
   const {
     minFreq = 55.0,   // 많이 풀린 6번줄(A1 근처)까지 커버
     maxFreq = 1050.0, // 하이프렛 및 크로매틱 고음 커버
-    yinThreshold = 0.14,
-    maxConfidenceThreshold = 0.36,
-    rmsGate = 0.006,
+    yinThreshold = 0.13,
+    maxConfidenceThreshold = 0.19, // 신뢰도 81% 미만(주변 소음·잔향 끝물) 과감히 차단
+    rmsGate = 0.013,
   } = options;
 
   const rms = calculateRMS(buffer);
@@ -187,8 +187,8 @@ export function analyzeGuitarPitch(buffer, sampleRate, config = {}) {
     inTuneCents = IN_TUNE_CENTS,
   } = config;
 
-  // 일렉기타(언플러그드 생소리) 모드는 훨씬 낮은 음량 게이트 적용
-  const rmsGate = mode === 'electric' ? 0.0018 : 0.0065;
+  // 배경 생활소음·손가락 마찰음을 걸러내고 확실한 타현만 포착하는 안정화 게이트
+  const rmsGate = mode === 'electric' ? 0.0042 : 0.0135;
   const pitch = detectPitchYIN(buffer, sampleRate, {
     rmsGate,
     minFreq: 55,

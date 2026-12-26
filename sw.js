@@ -1,4 +1,4 @@
-const CACHE_NAME = 'guitar-tuner-pwa-v1';
+const CACHE_NAME = 'guitar-tuner-pwa-v2';
 const ASSETS = [
   './',
   './index.html',
@@ -6,6 +6,7 @@ const ASSETS = [
   './css/style.css',
   './js/app.js',
   './js/pitch-detector.js',
+  './js/pitch-stabilizer.js',
   './js/audio-engine.js',
   './js/tuner-canvas.js',
   './js/headstock-svg.js',
@@ -28,20 +29,18 @@ self.addEventListener('activate', (event) => {
   );
 });
 
+// 네트워크 우선 + 오프라인 캐시 폴백 (온라인 접속 시 항상 최신 버전 즉시 반영)
 self.addEventListener('fetch', (event) => {
   if (event.request.method !== 'GET') return;
   event.respondWith(
-    caches.match(event.request).then((cached) => {
-      const fetchPromise = fetch(event.request)
-        .then((networkRes) => {
-          if (networkRes && networkRes.status === 200) {
-            const copy = networkRes.clone();
-            caches.open(CACHE_NAME).then((cache) => cache.put(event.request, copy));
-          }
-          return networkRes;
-        })
-        .catch(() => cached);
-      return cached || fetchPromise;
-    })
+    fetch(event.request)
+      .then((networkRes) => {
+        if (networkRes && networkRes.status === 200) {
+          const copy = networkRes.clone();
+          caches.open(CACHE_NAME).then((cache) => cache.put(event.request, copy));
+        }
+        return networkRes;
+      })
+      .catch(() => caches.match(event.request))
   );
 });

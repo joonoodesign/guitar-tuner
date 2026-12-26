@@ -56,8 +56,8 @@ export class TunerPitchCanvas {
   pushReading(reading, lockedSuccess = false) {
     const now = performance.now();
     if (!reading || !reading.detected) {
-      // 0.85초 이상 신호가 없으면 대기 상태로 서서히 복귀
-      if (now - this.lastSignalTime > 850) {
+      // 1.1초 이상 신호가 없을 때만 대기 상태로 서서히 복귀 (타현 사이 흔들림 방지)
+      if (now - this.lastSignalTime > 1100) {
         this.active = false;
         this.lockedSuccess = false;
       }
@@ -66,7 +66,8 @@ export class TunerPitchCanvas {
 
     this.lastSignalTime = now;
     this.active = true;
-    this.targetNormX = this.centsToNormX(reading.cents);
+    // 정음(inTune) 구간에서는 중앙 수직선(0)에 자석처럼 착 붙도록 고정
+    this.targetNormX = (reading.inTune || lockedSuccess) ? 0 : this.centsToNormX(reading.cents);
     this.displayValue = reading.displayValue;
     this.inTune = reading.inTune;
     this.lockedSuccess = lockedSuccess;
@@ -119,16 +120,18 @@ export class TunerPitchCanvas {
     ctx.stroke();
     ctx.restore();
 
-    // 4) 스무딩 및 꼬리선 샘플 기록
+    // 4) 유압식 관성 스무딩 및 꼬리선 샘플 기록
     if (this.active) {
-      this.currentNormX += (this.targetNormX - this.currentNormX) * 0.24;
+      const diffX = Math.abs(this.targetNormX - this.currentNormX);
+      const lerpRate = isGreen ? 0.16 : (diffX > 0.28 ? 0.18 : 0.095);
+      this.currentNormX += (this.targetNormX - this.currentNormX) * lerpRate;
       this.trail.unshift({
         x: centerX + this.currentNormX * maxOffsetX,
         time: now,
         green: isGreen,
       });
     } else {
-      this.currentNormX += (0 - this.currentNormX) * 0.12;
+      this.currentNormX += (0 - this.currentNormX) * 0.08;
     }
 
     // 1.35초 지난 꼬리선 포인트 정리

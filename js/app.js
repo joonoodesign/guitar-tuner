@@ -5,6 +5,7 @@
  */
 
 import { GUITAR_STRINGS, analyzeGuitarPitch, A4_FREQ } from './pitch-detector.js';
+import { PitchStabilizer } from './pitch-stabilizer.js';
 import { TunerAudioEngine } from './audio-engine.js';
 import { TunerPitchCanvas } from './tuner-canvas.js';
 import { renderHeadstockSVG, renderChromaticWheelHTML } from './headstock-svg.js';
@@ -24,6 +25,7 @@ const state = {
 };
 
 const audio = new TunerAudioEngine();
+const stabilizer = new PitchStabilizer();
 let pitchCanvas = null;
 
 // DOM 참조
@@ -182,6 +184,7 @@ function bindEvents() {
   el.chkAuto.addEventListener('change', () => {
     state.autoString = el.chkAuto.checked;
     state.inTuneStreakFrames = 0;
+    stabilizer.clearPitchWindow();
   });
 
   // 6개 줄 원형 버튼 (D·A·E / G·B·E): 터치 시 수동 선택 + 실제 기타 기준음 재생
@@ -192,6 +195,7 @@ function bindEvents() {
       state.autoString = false;
       el.chkAuto.checked = false;
       state.inTuneStreakFrames = 0;
+      stabilizer.setManualString(num);
       updateStringSelectionUI(false);
 
       const strObj = GUITAR_STRINGS.find((s) => s.number === num);
@@ -214,6 +218,7 @@ function bindEvents() {
       audio.setMode(nextMode);
       el.modeTabs.forEach((t) => t.classList.toggle('is-active', t === tab));
       state.inTuneStreakFrames = 0;
+      stabilizer.reset();
       renderCurrentStage();
     });
   });
@@ -277,12 +282,17 @@ function checkInitialTutorial() {
 let lastDspTime = 0;
 
 function mainLoop(now) {
-  // DSP 분석은 33ms(초당 30회) 주기로 실행하고, 캔버스 애니메이션은 60fps 유지
-  if (audio.isListening && now - lastDspTime >= 32) {
+  // DSP 분석은 36ms(초당 약 28회) 주기로 실행 후 5단계 안정화 필터 통과
+  if (audio.isListening && now - lastDspTime >= 36) {
     lastDspTime = now;
     const frame = audio.readTimeDomainBuffer();
     if (frame) {
-      const reading = analyzeGuitarPitch(frame.buffer, frame.sampleRate, {
+      const rawReading = analyzeGuitarPitch(frame.buffer, frame.sampleRate, {
+        mode: state.mode,
+        autoString: state.autoString,
+        lockedStringNumber: state.selectedString,
+      });
+      const reading = stabilizer.process(rawReading, now, {
         mode: state.mode,
         autoString: state.autoString,
         lockedStringNumber: state.selectedString,
@@ -366,7 +376,10 @@ function handlePitchReading(reading, now) {
 
 function registerServiceWorker() {
   if ('serviceWorker' in navigator && location.protocol.startsWith('http')) {
-    navigator.serviceWorker.register('./sw.js').catch(() => {});
+    navigator.serviceWorker
+      .register('./sw.js?v=2')
+      .then((reg) => reg.update().catch(() => {}))
+      .catch(() => {});
   }
 }
 
