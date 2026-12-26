@@ -56,14 +56,19 @@ export class TunerAudioEngine {
 
     this.sourceNode = ctx.createMediaStreamSource(this.mediaStream);
 
-    // 에어컨·발소리 초저역 험(<50Hz) 및 고주파 치찰음(>1400Hz) 정리
+    // 에어컨·발소리 초저역 험(<52Hz) 차단 + 스마트폰 소형 마이크 저역 기본파(E2~D3) 보강 + 고차 배음 억제
     this.highpassNode = ctx.createBiquadFilter();
     this.highpassNode.type = 'highpass';
-    this.highpassNode.frequency.value = 50;
+    this.highpassNode.frequency.value = 52;
+
+    this.bassBoostNode = ctx.createBiquadFilter();
+    this.bassBoostNode.type = 'lowshelf';
+    this.bassBoostNode.frequency.value = 165;
+    this.bassBoostNode.gain.value = 7.5;
 
     this.lowpassNode = ctx.createBiquadFilter();
     this.lowpassNode.type = 'lowpass';
-    this.lowpassNode.frequency.value = 1400;
+    this.lowpassNode.frequency.value = this.mode === 'chromatic' ? 1400 : 720;
 
     this.preampNode = ctx.createGain();
     this.updateModePreamp(this.mode);
@@ -73,7 +78,8 @@ export class TunerAudioEngine {
     this.analyserNode.smoothingTimeConstant = 0.0;
 
     this.sourceNode.connect(this.highpassNode);
-    this.highpassNode.connect(this.lowpassNode);
+    this.highpassNode.connect(this.bassBoostNode);
+    this.bassBoostNode.connect(this.lowpassNode);
     this.lowpassNode.connect(this.preampNode);
     this.preampNode.connect(this.analyserNode);
 
@@ -108,6 +114,9 @@ export class TunerAudioEngine {
     // 일렉기타 앰프 미연결 생소리는 진폭이 매우 작으므로 4.5배 프리앰프 증폭
     const targetGain = mode === 'electric' ? 4.5 : 1.35;
     this.preampNode.gain.setTargetAtTime(targetGain, this.audioCtx.currentTime, 0.03);
+    if (this.lowpassNode) {
+      this.lowpassNode.frequency.setTargetAtTime(mode === 'chromatic' ? 1400 : 720, this.audioCtx.currentTime, 0.03);
+    }
   }
 
   setSoundEnabled(enabled) {

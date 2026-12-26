@@ -122,9 +122,15 @@ export class TunerPitchCanvas {
 
     // 4) 유압식 관성 스무딩 및 꼬리선 샘플 기록
     if (this.active) {
-      const diffX = Math.abs(this.targetNormX - this.currentNormX);
-      const lerpRate = isGreen ? 0.16 : (diffX > 0.28 ? 0.18 : 0.095);
-      this.currentNormX += (this.targetNormX - this.currentNormX) * lerpRate;
+      if (isGreen) {
+        // 정음(초록 체크) 도달 시 중앙 수직선에 빠르게 안착해 파동 링과 1:1 정중앙 일치
+        this.currentNormX += (0 - this.currentNormX) * 0.42;
+        if (Math.abs(this.currentNormX) < 0.015) this.currentNormX = 0;
+      } else {
+        const diffX = Math.abs(this.targetNormX - this.currentNormX);
+        const lerpRate = diffX > 0.35 ? 0.28 : diffX > 0.15 ? 0.15 : 0.095;
+        this.currentNormX += (this.targetNormX - this.currentNormX) * lerpRate;
+      }
       this.trail.unshift({
         x: centerX + this.currentNormX * maxOffsetX,
         time: now,
@@ -145,8 +151,8 @@ export class TunerPitchCanvas {
       this.drawPitchTrail(ctx, bubbleY, h - 16, now, trailDuration);
     }
 
-    // 6) 정음 완료 시 에메랄드 파동 링
-    const bubbleX = centerX + this.currentNormX * maxOffsetX;
+    // 6) 정음 완료 시 에메랄드 파동 링 (버블 실제 중심과 일치)
+    const bubbleX = isGreen ? centerX : centerX + this.currentNormX * maxOffsetX;
     if (this.rippleAlpha > 0.02) {
       ctx.save();
       ctx.strokeStyle = `rgba(24, 232, 116, ${this.rippleAlpha.toFixed(3)})`;

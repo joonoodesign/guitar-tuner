@@ -64,7 +64,9 @@ function init() {
   checkInitialTutorial();
   tryAutoStartIfPermitted();
   registerServiceWorker();
-  requestAnimationFrame(mainLoop);
+  // 화면 렌더링(rAF)과 분리된 35ms 고정 주기로 오디오 DSP 판정 구동
+  setInterval(runDspTick, 35);
+  requestAnimationFrame(renderLoop);
 }
 
 function renderCurrentStage() {
@@ -279,30 +281,30 @@ function checkInitialTutorial() {
   }
 }
 
-let lastDspTime = 0;
-
-function mainLoop(now) {
-  // DSP 분석은 36ms(초당 약 28회) 주기로 실행 후 5단계 안정화 필터 통과
-  if (audio.isListening && now - lastDspTime >= 36) {
-    lastDspTime = now;
-    const frame = audio.readTimeDomainBuffer();
-    if (frame) {
-      const rawReading = analyzeGuitarPitch(frame.buffer, frame.sampleRate, {
-        mode: state.mode,
-        autoString: state.autoString,
-        lockedStringNumber: state.selectedString,
-      });
-      const reading = stabilizer.process(rawReading, now, {
-        mode: state.mode,
-        autoString: state.autoString,
-        lockedStringNumber: state.selectedString,
-      });
-      handlePitchReading(reading, now);
-    }
+function runDspTick() {
+  if (!audio.isListening) return;
+  const now = performance.now();
+  const frame = audio.readTimeDomainBuffer();
+  if (!frame) return;
+  const rawReading = analyzeGuitarPitch(frame.buffer, frame.sampleRate, {
+    mode: state.mode,
+    autoString: state.autoString,
+    lockedStringNumber: state.selectedString,
+  });
+  const reading = stabilizer.process(rawReading, now, {
+    mode: state.mode,
+    autoString: state.autoString,
+    lockedStringNumber: state.selectedString,
+  });
+  handlePitchReading(reading, now);
+  if (document.hidden) {
+    pitchCanvas.render(now);
   }
+}
 
+function renderLoop(now) {
   pitchCanvas.render(now);
-  requestAnimationFrame(mainLoop);
+  requestAnimationFrame(renderLoop);
 }
 
 function handlePitchReading(reading, now) {
@@ -377,7 +379,7 @@ function handlePitchReading(reading, now) {
 function registerServiceWorker() {
   if ('serviceWorker' in navigator && location.protocol.startsWith('http')) {
     navigator.serviceWorker
-      .register('./sw.js?v=2')
+      .register('./sw.js?v=3')
       .then((reg) => reg.update().catch(() => {}))
       .catch(() => {});
   }

@@ -82,7 +82,7 @@ export function detectPitchYIN(buffer, sampleRate, options = {}) {
     cmndf[tau] = runningSum > 0 ? (diff[tau] * tau) / runningSum : 1;
   }
 
-  // 3) 첫 임계값 이하 골짜기(Local Minimum) 탐색 → 배음 옥타브 튐 원천 방지
+  // 3) 첫 임계값 이하 골짜기(Local Minimum) 탐색
   let tauEstimate = -1;
   for (let tau = tauMin; tau <= tauMax; tau++) {
     if (cmndf[tau] < yinThreshold) {
@@ -112,6 +112,56 @@ export function detectPitchYIN(buffer, sampleRate, options = {}) {
   if (tauEstimate === -1) {
     return { detected: false, frequency: 0, confidence: 0, rms };
   }
+
+  // 포물선 보간 최소값 헬퍼 (정수 샘플 격자 위상 오차 제거)
+  const interpolatedCmndf = (idx) => {
+    if (idx <= 1 || idx >= tauMax) return cmndf[idx];
+    const s0 = cmndf[idx - 1];
+    const s1 = cmndf[idx];
+    const s2 = cmndf[idx + 1];
+    const denom = 2 * (2 * s1 - s2 - s0);
+    if (Math.abs(denom) > 1e-12) {
+      const delta = (s2 - s0) / denom;
+      if (Math.abs(delta) < 1) {
+        return Math.max(0, s1 - 0.25 * (s0 - s2) * delta);
+      }
+    }
+    return s1;
+  };
+
+  // 4-B) ★ 서브하모닉(2·tau, 3·tau, 4·tau) 기본파 복원 검증
+  // 진짜 고음(예: 1번줄 E4)은 tauEstimate 자체에서 이미 보간 cmndf가 0에 수렴(<0.015)하므로 나눗셈 금지.
+  // 반면 기본파가 감쇠해 배음(T0/2, T0/3)에 걸린 저음현은 tauEstimate에 홀수 배음 잔차(>0.018)가 남고 정수배 주기(k*tau)에서 잔차가 소멸함.
+  let bestFundamentalTau = tauEstimate;
+  let bestCmndf = interpolatedCmndf(tauEstimate);
+
+  if (bestCmndf > 0.016) {
+    for (const mult of [2, 3, 4]) {
+      const center = Math.round(tauEstimate * mult);
+      if (center > tauMax) break;
+      const searchRadius = Math.max(3, Math.round(tauEstimate * 0.06));
+      const lo = Math.max(tauMin, center - searchRadius);
+      const hi = Math.min(tauMax, center + searchRadius);
+
+      let subTau = -1;
+      let subMinVal = Infinity;
+      for (let t = lo; t <= hi; t++) {
+        if (cmndf[t] < subMinVal) {
+          subMinVal = cmndf[t];
+          subTau = t;
+        }
+      }
+
+      if (subTau !== -1) {
+        const subInterp = interpolatedCmndf(subTau);
+        if (subInterp < maxConfidenceThreshold && subInterp < bestCmndf * 0.45 && (bestCmndf - subInterp) > 0.015) {
+          bestFundamentalTau = subTau;
+          bestCmndf = subInterp;
+        }
+      }
+    }
+  }
+  tauEstimate = bestFundamentalTau;
 
   // 5) 포물선 서브샘플 정밀 보간 (raw diff 기준으로 위상 왜곡 최소화)
   let betterTau = tauEstimate;

@@ -107,6 +107,37 @@
       assert(elec.detected && elec.stringInfo.number === 3, '일렉 저음량 감지 실패');
       logs.push('PASS Electric Unplugged Sensitivity');
 
+      // 6. ★ [영구 회귀 테스트] 타현 후 기본파가 감쇠하고 2배음이 지배적일 때 낮은 음(-18c)이 높은 쪽(+)으로 튀지 않는지 전 6현 검증
+      for (const str of GUITAR_STRINGS) {
+        const trueFreq = str.freq * Math.pow(2, -18 / 1200); // 모든 줄 -18c (낮은 상태)
+        const decayStab = new PitchStabilizer();
+        for (let frame = 0; frame < 20; frame++) {
+          const sec = frame * 0.04;
+          const a1 = 0.42 * Math.exp(-sec * 4.2); // 기본파 급속 감쇠 (0.7초 후 0.02까지 소멸)
+          const a2 = 0.95 * Math.exp(-sec * 1.0); // 2배음(옥타브 위) 강력 유지
+          const a3 = 0.70 * Math.exp(-sec * 4.5);
+          const a4 = 0.40 * Math.exp(-sec * 6.0);
+          const buf = new Float32Array(4096);
+          for (let i = 0; i < 4096; i++) {
+            const tm = sec + i / 48000;
+            buf[i] = 0.18 * (
+              a1 * Math.sin(2 * Math.PI * trueFreq * tm) +
+              a2 * Math.sin(2 * Math.PI * trueFreq * 2 * tm + 0.4) +
+              a3 * Math.sin(2 * Math.PI * trueFreq * 3 * tm + 0.8) +
+              a4 * Math.sin(2 * Math.PI * trueFreq * 4 * tm + 1.1)
+            );
+          }
+          const raw = analyzeGuitarPitch(buf, 48000, { mode: 'acoustic', autoString: true });
+          const out = decayStab.process(raw, 5000 + frame * 40, { mode: 'acoustic', autoString: true });
+          if (out.detected) {
+            assert(out.stringInfo.number === str.number, `${str.id} 감쇠 중 줄 번호 변경됨 -> ${out.stringInfo.id}`);
+            assert(out.rawSmoothedCents < -14 && out.rawSmoothedCents > -22, `${str.id} 감쇠 중 고음 쏠림 발생: ${out.rawSmoothedCents.toFixed(1)}c`);
+            assert(out.direction === 'up', `${str.id} 코칭 방향이 '올리기(up)'로 유지되어야 함`);
+          }
+        }
+      }
+      logs.push('PASS All 6 Strings Pluck-Decay Anti-High-Jump (-18c stays -18c through full 0.8s decay)');
+
       window.__TEST_RESULT__ = { ok: true, logs };
       document.getElementById('testOutput').textContent = 'ALL_PASS\n' + logs.join('\n');
     } catch (e) {
